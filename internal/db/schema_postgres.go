@@ -734,7 +734,7 @@ func pgEnsureSQLiteCompat(ctx context.Context, db *sql.DB) error {
 
 		// json(TEXT) → jsonb. Mirrors SQLite's json() which validates and
 		// normalizes a JSON string. Returns a jsonb; NULL for invalid input.
-		`CREATE OR REPLACE FUNCTION json(v TEXT) RETURNS jsonb
+		`CREATE OR REPLACE FUNCTION "json"(v TEXT) RETURNS jsonb
 		 LANGUAGE sql IMMUTABLE AS $$
 		   SELECT v::jsonb
 		 $$`,

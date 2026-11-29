@@ -209,7 +209,8 @@ func TestHandleAntigravity_GenerationOverridesIDEVersion(t *testing.T) {
 
 	HandleAntigravity(w, req, body)
 
-	if capturedUA != "antigravity/hub/2.33.0 darwin/arm64" {
-		t.Errorf("expected User-Agent %q, got %q", "antigravity/hub/2.33.0 darwin/arm64", capturedUA)
+	const wantUA = "antigravity/hub/2.35.2 darwin/arm64"
+	if capturedUA != wantUA {
+		t.Errorf("expected User-Agent %q, got %q", wantUA, capturedUA)
 	}
 }

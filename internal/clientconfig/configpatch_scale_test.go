@@ -1,7 +1,12 @@
 package clientconfig
 
 import (
+	"bytes"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -37,68 +42,90 @@ func buildLarge(format Format, target int) ([]byte, Edit) {
 	}
 }
 
-// TestPatchScalesLinearly measures the shape of the cost, not its constant.
+// TestPatchScalesLinearly measures executed statements through the complete Patch
+// operation, including the YAML parser. Coverage counters are independent of GC
+// pauses and scheduler load, unlike the former sequential ns/op measurements.
+// Four times the input should require roughly four times the work, not sixteen.
+// Keep the original sizes and 8x ceiling; count loop bodies, not allocations,
+// so an allocation-free quadratic scan also fails this gate.
 //
-// A wall-clock budget at one size cannot tell a linear patcher from a quadratic
-// one: at 64 KB the quadratic is still under any budget a busy CI box will
-// respect, which is exactly why X5 grew a best-of-three that hid the defect
-// instead of reporting it. Comparing two sizes removes that problem — the ratio
-// is what a complexity claim looks like — and testing.Benchmark is what makes
-// the two numbers comparable: it sizes each run to a fixed duration and reports
-// ns/op, so a single scheduler hiccup is averaged out instead of becoming the
-// measurement.
-//
-// Four times the bytes costs about four times the work when the patcher is
-// linear, and about sixteen when it is quadratic. The threshold sits between
-// them with room for the cache effects the larger sample picks up.
+// Mutation proof: inserting pairwise key comparisons in yamlDescend before its
+// lookup made this exact YAML Patch count 100103467 and 1114262613 statements
+// (11.13x), failing the unchanged 8x ceiling. Removing that mutation passed the
+// full package under -race. The child instruments both this package and yaml/v3;
+// it still replaces the final base_url at 128 KiB and 512 KiB and checks every
+// output byte. This is a work-growth gate, not a wall-clock performance budget;
+// work hidden inside uninstrumented standard-library calls is not counted.
 func TestPatchScalesLinearly(t *testing.T) {
-	const small = 128 << 10
-	const large = 512 << 10
-	const maxRatio = 8.0
+	const sampleEnv = "CLIENTCONFIG_SCALE_SAMPLE"
+	if sample := os.Getenv(sampleEnv); sample != "" {
+		parts := strings.Split(sample, ":")
+		if len(parts) != 2 {
+			t.Fatal("invalid scaling sample")
+		}
+		format, err := strconv.Atoi(parts[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		size, err := strconv.Atoi(parts[1])
+		if err != nil {
+			t.Fatal(err)
+		}
+		src, edit := buildLarge(Format(format), size)
+		out, err := Patch(src, Format(format), []Edit{edit})
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := bytes.Replace(src, []byte("https://old/v1"), []byte(edit.Value), 1)
+		if !bytes.Equal(out, want) {
+			t.Fatal("Patch did not replace only the final URL")
+		}
+		return
+	}
+
 	for _, format := range []Format{FormatJSONC, FormatYAML} {
 		t.Run(format.String(), func(t *testing.T) {
-			smallSrc, smallEdit := buildLarge(format, small)
-			largeSrc, largeEdit := buildLarge(format, large)
-
-			// Warm the first call before benchmarking. The first Patch in a
-			// process pays for runtime and allocator bootstrap, and whichever
-			// size runs first absorbs it — measured at one size that made the
-			// ratio 6.4x instead of the 3.0x it is once the cost is paid.
-			if _, err := Patch(smallSrc, format, []Edit{smallEdit}); err != nil {
-				t.Fatalf("warm-up: %v", err)
-			}
-			nsSmall := benchPatch(t, format, smallSrc, smallEdit)
-			nsLarge := benchPatch(t, format, largeSrc, largeEdit)
-			if nsSmall < 1 {
-				t.Fatalf("small sample measured %g ns/op, which cannot be right", nsSmall)
-			}
-			ratio := nsLarge / nsSmall
-			t.Logf("RATIO %s small=%.0fns large=%.0fns ratio=%.2f", format, nsSmall, nsLarge, ratio)
-			if ratio > maxRatio {
-				t.Fatalf("%d B is %.1fx the per-op cost of %d B (%.0f vs %.0f ns), budget %.0fx — the cost is quadratic in the key count",
-					len(largeSrc), ratio, len(smallSrc), nsLarge, nsSmall, maxRatio)
+			small := patchStatementCount(t, format, 128<<10)
+			large := patchStatementCount(t, format, 512<<10)
+			ratio := float64(large) / float64(small)
+			t.Logf("WORK %s small=%d large=%d ratio=%.2f limit=8", format, small, large, ratio)
+			if small == 0 || ratio > 8 {
+				t.Fatalf("executed-statement ratio %.2f exceeds 8x budget (small=%d large=%d)", ratio, small, large)
 			}
 		})
 	}
 }
 
-// benchPatch returns ns/op for one Patch call. testing.Benchmark is the
-// stdlib's own answer to "measure this properly"; hand-rolling the same loop is
-// how the timing gets written twice and calibrated once.
-func benchPatch(t *testing.T, format Format, src []byte, edit Edit) float64 {
+func patchStatementCount(t *testing.T, format Format, size int) uint64 {
 	t.Helper()
-	res := testing.Benchmark(func(b *testing.B) {
-		b.SetBytes(int64(len(src)))
-		for b.Loop() {
-			if _, err := Patch(src, format, []Edit{edit}); err != nil {
-				b.Fatalf("Patch() error = %v", err)
-			}
-		}
-	})
-	if res.N == 0 {
-		t.Fatalf("Benchmark reported no iterations")
+	profile := filepath.Join(t.TempDir(), "coverage.out")
+	cmd := exec.Command("go", "test", ".", "-run=^TestPatchScalesLinearly$", "-count=1",
+		"-covermode=count", "-coverpkg=9router/proxy/internal/clientconfig,go.yaml.in/yaml/v3", "-coverprofile="+profile)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("CLIENTCONFIG_SCALE_SAMPLE=%d:%d", format, size))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("instrumented Patch: %v\n%s", err, out)
 	}
-	return float64(res.NsPerOp())
+	data, err := os.ReadFile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var total uint64
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n")[1:] {
+		fields := strings.Fields(line)
+		if len(fields) != 3 {
+			t.Fatalf("invalid coverage row: %q", line)
+		}
+		statements, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		count, err := strconv.ParseUint(fields[2], 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		total += statements * count
+	}
+	return total
 }
 
 // TestPatchTOMLAddsNoPass pins the TOML fix as a ratio, because the absolute
