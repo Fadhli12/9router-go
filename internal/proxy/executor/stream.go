@@ -1362,8 +1362,12 @@ func handleCommandcodeStream(w http.ResponseWriter, req *Request, upstream io.Re
 		}
 	}()
 
+	// The shared SSE policy (proxy.scanEvents) accepts lines up to 10 MiB, so a
+	// frame the gateway relays on every other provider must not be cut here: the
+	// 256 KiB cap aborted the stream with bufio.ErrTooLong mid-answer. The pooled
+	// buffer is only the starting size; the scanner grows past it on demand.
 	scanner := bufio.NewScanner(upstream)
-	scanner.Buffer(*bufPtr, 256*1024)
+	scanner.Buffer(*bufPtr, 10*1024*1024)
 
 	var headersWritten bool
 	// semanticToken reports whether a chunk carries a real content or

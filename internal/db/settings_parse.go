@@ -209,6 +209,9 @@ func applyPromptSettings(s *SettingsData, raw map[string]any) {
 	if v, ok := raw["compactEnabled"].(bool); ok {
 		s.CompactEnabled = v
 	}
+	if v, ok := raw["safeCleanupEnabled"].(bool); ok {
+		s.SafeCleanupEnabled = v
+	}
 }
 
 func applyHeadroomSettings(s *SettingsData, raw map[string]any) {

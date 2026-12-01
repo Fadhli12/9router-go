@@ -530,8 +530,12 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 				if boundConn != nil && !excludeSet[boundConn.ID] && codexAccountServesModel(boundConn, model) {
 					if serviceKind == "" || boundConn.IsMediaActive(serviceKind) {
 						if !h.connectionModelBlocked(boundConn, provider, model) {
-							if until, ok := db.ConnectionBlockedUntil(boundConn.Data); !ok || !until.After(now) {
-								conn = boundConn
+							// A rejected grant or a banned account is never bypassed, even
+							// flagged: waiting the park out cannot repair either one.
+							if _, binding := bindingParkBlocked(boundConn, now); !binding {
+								if until, ok := accountParkBlocked(boundConn, now); !ok || !until.After(now) {
+									conn = boundConn
+								}
 							}
 						}
 					}
@@ -597,12 +601,32 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 					// dead accounts until a live 429/401 locked them, and a rejected
 					// grant cost a token-endpoint call on every request until the IP
 					// was rate limited. Upstream parity: filterAvailableAccounts.
-					if until, ok := db.ConnectionBlockedUntil(c.Data); ok && until.After(now) {
+					//
+					// ignoreRateLimit shortens exactly the quota half of that park:
+					// a flagged account is handed out while rateLimitedUntil is
+					// still in the future, and the ride-out window is logged so an
+					// operator can see the bypass working.
+					// The reauth and ban parks the bypass must not lift: a dead
+					// grant answers 401 and a banned account answers 403, so
+					// waiting either out cannot make the connection usable.
+					if until, ok := bindingParkBlocked(c, now); ok {
 						inCooldown = append(inCooldown, c)
 						if cooldownUntil.IsZero() || until.Before(cooldownUntil) {
 							cooldownUntil = until
 						}
 						continue
+					}
+					if until, ok := accountParkBlocked(c, now); ok && until.After(now) {
+						if ride := ignoredAccountPark(c, now); !ride.IsZero() {
+							log.Info("connections", "ignoring rate-limit cooldown on flagged connection",
+								"provider", provider, "conn", c.ID, "parkedUntil", ride.UTC().Format(time.RFC3339))
+						} else {
+							inCooldown = append(inCooldown, c)
+							if cooldownUntil.IsZero() || until.Before(cooldownUntil) {
+								cooldownUntil = until
+							}
+							continue
+						}
 					}
 				}
 				conn = c
@@ -687,8 +711,19 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 // The lock fields are read from the blob the rotation loop already holds in
 // memory: a row fetch per check here ran 2N queries per rotation pass on an
 // N-connection pool, each re-reading the same row the loop is iterating.
+//
+// ignoreRateLimit also lifts the per-model lock and the quota cache for this
+// connection: on a custom endpoint the operator knows a model-scoped 429 is
+// the same upstream window as everything else, and waiting three lock windows
+// out is exactly what the toggle promises not to do. The provider quota cache
+// (antigravity/codex) is lifted too — it is the same category of
+// wait-the-window-out for this account. The OAuth reauth park stays binding;
+// a dead grant answers 401 until re-logged.
 func (h *ChatHandler) connectionModelBlocked(c *models.ProviderConnection, provider, model string) bool {
 	if model == "" {
+		return false
+	}
+	if ignoresRateLimit(c) {
 		return false
 	}
 	lockKey := canonicalLockModel(provider, model)
@@ -743,7 +778,14 @@ func (h *ChatHandler) pinnedConnectionIneligible(ctx context.Context, conn *mode
 			return true, "media disabled for " + kind
 		}
 	}
-	if until, ok := db.ConnectionBlockedUntil(conn.Data); ok && until.After(time.Now()) {
+	now := time.Now()
+	// The reauth and ban parks stay binding even for a flagged
+	// connection: neither is repaired by waiting it out.
+	if until, ok := bindingParkBlocked(conn, now); ok && until.After(now) {
+		return true, "account cooldown until " + until.UTC().Format(time.RFC3339)
+	}
+	// The quota park is the one ignoreRateLimit lifts.
+	if until, ok := accountParkBlocked(conn, now); ok && until.After(now) {
 		return true, "account cooldown until " + until.UTC().Format(time.RFC3339)
 	}
 	if model == "" {
@@ -812,12 +854,13 @@ func filterConnectionsByEnabledModels(provider string, conns []*models.ProviderC
 	return kept
 }
 
-// filterExpiredQoderConnections drops qoder/qoder-cn connections whose persisted
-// token expiry has passed. Qoder device tokens carry no refresh grant, so an
-// expired credential is terminal and must not be selected for a request. Rows
-// with no expiry (legacy logins) are kept; every other provider is untouched.
+// filterExpiredQoderConnections drops qoder/qoder-cn/qoder-team connections
+// whose persisted token expiry has passed. Qoder device tokens carry no
+// refresh grant, so an expired credential is terminal and must not be selected
+// for a request. Rows with no expiry (legacy logins) are kept; every other
+// provider is untouched.
 func filterExpiredQoderConnections(provider string, conns []*models.ProviderConnection) []*models.ProviderConnection {
-	if provider != "qoder" && provider != "qoder-cn" {
+	if provider != "qoder" && provider != "qoder-cn" && provider != "qoder-team" {
 		return conns
 	}
 	kept := make([]*models.ProviderConnection, 0, len(conns))

@@ -150,7 +150,7 @@ var usageSupportedProviders = []string{
 	"commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-cli", "gemini-web", "github", "glm", "glm-cn",
 	"grok-cli", "groq", "kimi", "kiro", "minimax", "minimax-cn", "minimax-code",
 	"minimax-code-global", "ollama", "opendesign",
-	"free-pi", "freebuff", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "trae",
+	"free-pi", "freebuff", "opencode-go", "opencode-zen", "qoder", "qoder-cn", "qoder-team", "trae",
 	"vercel-ai-gateway", "xiaomi-mimo", "zed",
 	"zcode",
 }
@@ -160,7 +160,7 @@ var usageSupportedProviders = []string{
 var usageApikeyProviders = []string{
 	"clinepass", "cloudflare-ai", "codebuddy-cn", "codebuddy-intl", "commandcode", "commandcode-goat", "deeprelay", "deepseek", "gemini-web", "glm",
 	"glm-cn", "groq", "kimi", "kiro", "minimax", "minimax-cn", "ollama",
-	"free-pi", "freebuff", "opencode-go", "opencode-zen", "opendesign", "qoder", "qoder-cn",
+	"free-pi", "freebuff", "opencode-go", "opencode-zen", "opendesign", "qoder", "qoder-cn", "qoder-team",
 	"vercel-ai-gateway", "xiaomi-mimo",
 }
 
@@ -333,6 +333,7 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 		// badges (⏱), quota/rate-limit panels, model assignment. Secret
 		// keys (apiKey/accessToken/refreshToken/authToken/...) stay dropped.
 		"backoffLevel", "rateLimitedUntil", "rateLimit", "rateLimitsByModel",
+		"ignoreRateLimit",
 		"freebuffModel", "assignedModel", "freebucks", "allowPrivateNetworking",
 	} {
 		if v, ok := data[f]; ok && v != nil {
@@ -416,16 +417,19 @@ func sanitizeProviderConnection(c *models.ProviderConnection) map[string]any {
 // add-key modal sends, mirroring upstream POST /api/providers: priority,
 // providerSpecificData, testStatus and proxyPoolId.
 type createConnectionRequest struct {
-	ID                   string         `json:"id"`
-	Provider             string         `json:"provider"`
-	AuthType             string         `json:"authType"`
-	Name                 string         `json:"name"`
-	DisplayName          string         `json:"displayName"`
-	APIKey               string         `json:"apiKey"`
-	TestStatus           string         `json:"testStatus"`
-	ProxyPoolID          string         `json:"proxyPoolId"`
-	Priority             *int           `json:"priority"`
-	DefaultModel         string         `json:"defaultModel"`
+	ID           string `json:"id"`
+	Provider     string `json:"provider"`
+	AuthType     string `json:"authType"`
+	Name         string `json:"name"`
+	DisplayName  string `json:"displayName"`
+	APIKey       string `json:"apiKey"`
+	TestStatus   string `json:"testStatus"`
+	ProxyPoolID  string `json:"proxyPoolId"`
+	Priority     *int   `json:"priority"`
+	DefaultModel string `json:"defaultModel"`
+	// IgnoreRateLimit carries the operator's bypass flag straight into the
+	// data blob, mirroring what PUT /api/connections/{id} accepts.
+	IgnoreRateLimit      bool           `json:"ignoreRateLimit"`
 	ProviderSpecificData map[string]any `json:"providerSpecificData"`
 	Data                 any            `json:"data"`
 	// AllowOverwrite (or its legacy `overwrite` spelling) states that a
@@ -532,6 +536,9 @@ func (h *DashboardHandler) HandleCreateConnection(w http.ResponseWriter, r *http
 	}
 	if req.AllowPrivateNetworking {
 		dataMap["allowPrivateNetworking"] = true
+	}
+	if req.IgnoreRateLimit {
+		dataMap["ignoreRateLimit"] = true
 	}
 
 	// Upstream POST /api/providers rebuilds providerSpecificData from the node
@@ -751,6 +758,12 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	_, hasAssignedModel := rawBody["assignedModel"]
 	_, hasProxyPool := rawBody["proxyPoolId"]
 	_, hasAllowPrivate := rawBody["allowPrivateNetworking"]
+	hasIgnoreRateLimit := false
+	var ignoreRateLimitVal bool
+	if v, ok := rawBody["ignoreRateLimit"].(bool); ok {
+		hasIgnoreRateLimit = true
+		ignoreRateLimitVal = v
+	}
 	hasMediaEnabled := false
 	var mediaEnabledVal bool
 	if v, ok := rawBody["mediaEnabled"].(bool); ok {
@@ -831,7 +844,7 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	}
 
 	// Fast path: if only updating active status
-	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds {
+	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds && !hasIgnoreRateLimit {
 		if err := h.Repo.SetConnectionStatus(id, a); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 			return
@@ -864,7 +877,7 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	}
 
 	dataStr := existing.Data
-	if hasData || hasPSD || hasAssignedModel || hasProxyPool || hasAPIKey || hasAllowPrivate || hasMediaEnabled || hasIsMediaActive || hasDisabledKinds {
+	if hasData || hasPSD || hasAssignedModel || hasProxyPool || hasAPIKey || hasAllowPrivate || hasMediaEnabled || hasIsMediaActive || hasDisabledKinds || hasIgnoreRateLimit {
 		dataMap := make(map[string]any)
 		if existing.Data != "" {
 			_ = json.Unmarshal([]byte(existing.Data), &dataMap)
@@ -943,6 +956,16 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 				dataMap["allowPrivateNetworking"] = true
 			} else {
 				delete(dataMap, "allowPrivateNetworking")
+			}
+		}
+
+		if hasIgnoreRateLimit {
+			// Same shape as allowPrivateNetworking: false removes the field so
+			// a cleared toggle does not leave a stale false in the blob.
+			if ignoreRateLimitVal {
+				dataMap["ignoreRateLimit"] = true
+			} else {
+				delete(dataMap, "ignoreRateLimit")
 			}
 		}
 
@@ -1276,6 +1299,17 @@ func setMissing(item map[string]any, key string, value any) {
 // itself, and a second copy of this provider-by-provider chain would be free
 // to drift from the one the dashboard imports models with (#179).
 func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.Request, id string) {
+	// A 401 this handler writes is never the dashboard's own session expiry —
+	// the auth middleware answers that before this handler runs. It is an
+	// upstream provider rejecting the connection's credential (mirrored by the
+	// branches below) or a local guard for a credential-less connection. The
+	// SPA's API client reads any 401 as "session died" and navigates to the
+	// login screen, and after the re-login it lands on the endpoint tab, so an
+	// expired provider token silently threw the operator off the provider page
+	// instead of showing the fetch failure. Serve it as a gateway error; the
+	// body still names the upstream status for the operator.
+	w = &modelsNotSessionError{ResponseWriter: w}
+
 	conn, err := h.Repo.GetProviderConnectionByID(id)
 	if err != nil || conn == nil {
 		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
@@ -1312,7 +1346,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			// A missing provider token is a domain error, not an expired
 			// dashboard session. 401 here would make the API client treat it as
 			// a logged-out session and bounce the dashboard to /login.
-			handlerutil.WriteJSONError(w, http.StatusBadRequest, "no valid token found")
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no valid token found")
 			return
 		}
 		projectID := "antigravity"
@@ -1388,7 +1422,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			token = connData.APIKey
 		}
 		if token == "" {
-			handlerutil.WriteJSONError(w, http.StatusBadRequest, "no valid token found")
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no valid token found")
 			return
 		}
 		projectID := ""
@@ -1459,7 +1493,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			token = connData.APIKey
 		}
 		if token == "" {
-			handlerutil.WriteJSONError(w, http.StatusBadRequest, "no valid token found")
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no valid token found")
 			return
 		}
 		headers := map[string]string{
@@ -1545,7 +1579,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			token = connData.APIKey
 		}
 		if token == "" {
-			handlerutil.WriteJSONError(w, http.StatusBadRequest, "no valid token found")
+			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no valid token found")
 			return
 		}
 		// OAuth connections present the 9Router identity plus the WorkOS bearer
@@ -1677,7 +1711,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 	}
 	// Qoder's catalogue lives behind a COSY-signed gateway endpoint rather than
 	// a plain /models URL, so it needs its own branch.
-	if conn.Provider == "qoder" || conn.Provider == "qoder-cn" {
+	if conn.Provider == "qoder" || conn.Provider == "qoder-cn" || conn.Provider == "qoder-team" {
 		token := connData.APIKey
 		if token == "" {
 			token = connData.AccessToken
@@ -1947,6 +1981,20 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 		"connectionId": conn.ID,
 		"models":       models,
 	})
+}
+
+// modelsNotSessionError rewrites a 401 written by the models branches into a
+// 502 so the SPA's API client does not read an upstream provider rejection as
+// an expired dashboard session. See writeConnectionModels.
+type modelsNotSessionError struct {
+	http.ResponseWriter
+}
+
+func (m *modelsNotSessionError) WriteHeader(code int) {
+	if code == http.StatusUnauthorized {
+		code = http.StatusBadGateway
+	}
+	m.ResponseWriter.WriteHeader(code)
 }
 
 // clineFreeTierEndpoint publishes Cline's free tier. The main /api/v1/models

@@ -12,6 +12,7 @@ import poolsEndpoints from './endpoints/pools.ts'
 import cliEndpoints from './endpoints/cli.ts'
 import authEndpoints from './endpoints/auth.ts'
 import jailbreakEndpoints from './endpoints/jailbreak.ts'
+import skillsEndpoints from './endpoints/skills.ts'
 
 import type {
   APIKey as BaseAPIKey,
@@ -37,6 +38,8 @@ export type {
   PlanInput,
   GuardrailPolicy,
   GuardrailLog,
+  SkillSearchHit,
+  FeaturedSkill,
   VaultStatus,
   Settings,
   ProviderOverridesResponse,
@@ -162,6 +165,7 @@ export const api = {
   ...cliEndpoints,
   ...authEndpoints,
   ...jailbreakEndpoints,
+  ...skillsEndpoints,
 
   syncFromOmniRoute: () =>
     request<{

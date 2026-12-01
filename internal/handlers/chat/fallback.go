@@ -474,9 +474,15 @@ func (h *ChatHandler) handleAccountFallback(
 				errMsg = fmt.Sprintf("%d upstream error", ue.StatusCode)
 			}
 			lockKey := canonicalLockModel(provider, model)
-			_ = h.Repo.LockConnectionModel(ctx, connObj.ID, lockKey, cooldownSec, classification.NewBackoffLevel)
-			if lockKey != model {
-				_ = h.Repo.LockConnectionModel(ctx, connObj.ID, model, cooldownSec, classification.NewBackoffLevel)
+			// ignoreRateLimit skips the per-model locks too (see
+			// comboLockRetryable): on a custom endpoint a model-scoped 429 is
+			// the same upstream window, and the lock would block the next
+			// request the toggle promised to keep serving.
+			if !ctxConnIgnoresRateLimit(connData) {
+				_ = h.Repo.LockConnectionModel(ctx, connObj.ID, lockKey, cooldownSec, classification.NewBackoffLevel)
+				if lockKey != model {
+					_ = h.Repo.LockConnectionModel(ctx, connObj.ID, model, cooldownSec, classification.NewBackoffLevel)
+				}
 			}
 			// Account-scoped cooldown alongside the per-model locks, so the
 			// selector can skip this account before spending a request
@@ -488,6 +494,17 @@ func (h *ChatHandler) handleAccountFallback(
 				if recErr := h.Repo.RecordConnectionScopedError(ctx, connObj.ID, model, "chat", ue.StatusCode, errorText, classification.NewBackoffLevel); recErr != nil {
 					log.Warn("fallback", "record connection error failed", "conn", connObj.ID, "error", recErr)
 				}
+			} else if ctxConnIgnoresRateLimit(connData) {
+				// The operator flagged this connection to keep serving while it
+				// is rate limited, so the park is not written: the error is
+				// recorded for the dashboard, the account stays in rotation, and
+				// the next request tries it again. The per-model locks above
+				// still stand.
+				if recErr := h.Repo.RecordConnectionScopedError(ctx, connObj.ID, model, "chat", ue.StatusCode, errorText, classification.NewBackoffLevel); recErr != nil {
+					log.Warn("fallback", "record connection error failed", "conn", connObj.ID, "error", recErr)
+				}
+				log.Info("fallback", "ignoring rate-limit park on flagged connection",
+					"conn", connObj.ID, "provider", provider, "model", model, "status", ue.StatusCode)
 			} else {
 				// Account-level bans (permanent/severe account failures) use the
 				// escalating lockout ladder keyed on the connection's consecutive
@@ -1973,6 +1990,39 @@ func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeN
 					"est_before", nextOrig,
 					"est_after", res.EstimatedAfter,
 					"outputs_stubbed", res.CompactedOutputs,
+					"saved_est", nextSaved,
+					"total_saved_est", savedTokens,
+					"saved_pct", fmt.Sprintf("%d%%", savedPct),
+				)
+			}
+			out = next
+		}
+	}
+	// Safe deterministic cleanup folds whitespace and drops duplicate system
+	// prompts: the two lossless techniques of OmniRoute's lite mode. It runs
+	// after the content savers (so it polishes what they left) and before the
+	// persona prompts (which only append, and must not be folded into a
+	// message they did not write). Fenced code passes byte-identical, so a
+	// provider prompt cache still hits on the folded bytes.
+	if h.TokenSaver.SafeCleanupEnabled() {
+		if next, did := tokensaver.ApplySafeCleanup(out); did {
+			nextOrig := len(out) / 4
+			nextCompressed := len(next) / 4
+			nextSaved := nextOrig - nextCompressed
+			if nextSaved > 0 {
+				// Same cumulative accounting as the savers above: the totals
+				// describe the body the provider is about to be billed for.
+				if nextOrig > origTokens {
+					origTokens = nextOrig
+				}
+				savedTokens += nextSaved
+				if origTokens > 0 {
+					savedPct = (savedTokens * 100) / origTokens
+				}
+				log.Info(
+					"token_saver", "safe cleanup folded whitespace and duplicate system prompts",
+					"orig_est", nextOrig,
+					"compressed_est", nextCompressed,
 					"saved_est", nextSaved,
 					"total_saved_est", savedTokens,
 					"saved_pct", fmt.Sprintf("%d%%", savedPct),

@@ -39,6 +39,8 @@ export interface ProviderConnection {
   mediaEnabled?: boolean
   isMediaActive?: boolean
   disabledKinds?: string[]
+  /** Operator flag: keep serving while the account-scoped rate-limit cooldown is active. */
+  ignoreRateLimit?: boolean
   providerSpecificData?: {
     assignedModel?: string | null
     disabledKinds?: string[]
@@ -348,6 +350,12 @@ export interface Settings {
    * serving model's context budget.
    */
   compactEnabled?: boolean
+  /**
+   * Safe deterministic cleanup: merges blank-line runs and strips trailing
+   * line whitespace (fenced code stays byte-identical) and drops a later
+   * system/developer message equal to an earlier one.
+   */
+  safeCleanupEnabled?: boolean
   cavemanEnabled?: boolean
   cavemanMode?: 'simple' | 'advance' | string
   cavemanLevel?: string
@@ -695,6 +703,8 @@ export interface CreateConnectionPayload {
   testStatus?: 'active' | 'unknown' | string
   proxyPoolId?: string | null
   defaultModel?: string
+  /** Operator flag: keep serving while the rate-limit cooldown is active. */
+  ignoreRateLimit?: boolean
   providerSpecificData?: Record<string, unknown>
 }
 
@@ -1366,4 +1376,24 @@ export interface MiniMaxCheckinResult {
   account: string
   accountId: string
   checkedAt: string
+}
+
+// One live agent-skills search hit. Mirrors dashboard.SkillSearchResult; only
+// the fields the dashboard renders are passed through from GitHub.
+export interface SkillSearchHit {
+  name: string
+  fullName: string
+  description: string
+  url: string
+  stars: number
+  owner: string
+  avatar: string
+}
+
+// One curated cold-start entry of the agent-skills featured list.
+export interface FeaturedSkill {
+  name: string
+  repo: string
+  why: string
+  install: string
 }
