@@ -147,15 +147,30 @@ func (r *Repo) GetProviderOverride(provider string) (*ProviderOverrides, error) 
 	if err != nil {
 		return nil, err
 	}
+	return providerOverrideFromRaw(raw, provider), nil
+}
+
+// GetProviderOverrideForRequest is the per-request twin: same answer, but the
+// settings row is read at most once per request through the request holder, so
+// the forward path's header-override merge does not pay a row read of its own.
+func (r *Repo) GetProviderOverrideForRequest(ctx context.Context, provider string) (*ProviderOverrides, error) {
+	raw, err := r.SettingsRawForRequest(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return providerOverrideFromRaw(raw, provider), nil
+}
+
+func providerOverrideFromRaw(raw map[string]any, provider string) *ProviderOverrides {
 	all, ok := raw["providerOverrides"].(map[string]any)
 	if !ok {
-		return nil, nil
+		return nil
 	}
 	entry, ok := all[provider].(map[string]any)
 	if !ok {
-		return nil, nil
+		return nil
 	}
-	return &ProviderOverrides{Headers: stringMap(entry["headers"])}, nil
+	return &ProviderOverrides{Headers: stringMap(entry["headers"])}
 }
 
 // SetProviderOverride stores or clears one provider's override. A nil override
@@ -194,6 +209,22 @@ func (r *Repo) GetGuardrailsEnabled() bool {
 	if err != nil || raw == nil {
 		return true
 	}
+	return guardrailsEnabledFromRaw(raw)
+}
+
+// GuardrailsEnabledForRequest is the per-request twin: same answer and same
+// default-on failure, but the settings row is read at most once per request
+// through the request holder — the outbound tap used to pay a row read of its
+// own on top of the inbound one.
+func (r *Repo) GuardrailsEnabledForRequest(ctx context.Context) bool {
+	raw, err := r.SettingsRawForRequest(ctx)
+	if err != nil || raw == nil {
+		return true
+	}
+	return guardrailsEnabledFromRaw(raw)
+}
+
+func guardrailsEnabledFromRaw(raw map[string]any) bool {
 	switch v := raw["guardrailsEnabled"].(type) {
 	case bool:
 		return v
@@ -249,12 +280,31 @@ const DefaultRateLimitSeconds = 60
 // than through GetSettings: a failed read must not stop a key's own limits from
 // being enforced, so every field falls back to the zero value rather than
 // erroring.
+// GetRateLimitDefaults reads the operator's global fallback. The rate-limit
+// middleware consults it once per request, so the request path uses
+// RateLimitDefaultsForRequest and rides the request's settings holder instead.
 func (r *Repo) GetRateLimitDefaults() RateLimitDefaults {
 	out := RateLimitDefaults{WindowSeconds: DefaultRateLimitSeconds}
 	raw, err := r.GetSettingsRaw()
 	if err != nil || raw == nil {
 		return out
 	}
+	return rateLimitDefaultsFromRaw(raw, out)
+}
+
+// RateLimitDefaultsForRequest is GetRateLimitDefaults on the request's settings
+// holder, so the per-request fallback lookup shares the one row read the rest of
+// the chain already paid for.
+func (r *Repo) RateLimitDefaultsForRequest(ctx context.Context) RateLimitDefaults {
+	out := RateLimitDefaults{WindowSeconds: DefaultRateLimitSeconds}
+	raw, err := r.SettingsRawForRequest(ctx)
+	if err != nil || raw == nil {
+		return out
+	}
+	return rateLimitDefaultsFromRaw(raw, out)
+}
+
+func rateLimitDefaultsFromRaw(raw map[string]any, out RateLimitDefaults) RateLimitDefaults {
 	if v, ok := raw["rateLimitEnabled"].(bool); ok {
 		out.Enabled = v
 	}

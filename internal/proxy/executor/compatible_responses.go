@@ -50,7 +50,7 @@ func ForwardCompatibleResponses(w http.ResponseWriter, req *Request) error {
 	if err != nil {
 		return fmt.Errorf("ForwardCompatibleResponses: %w", err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	// A non-200 is the provider's verdict and must surface as an upstreamError
 	// so the caller can fail over to the next account rather than streaming an

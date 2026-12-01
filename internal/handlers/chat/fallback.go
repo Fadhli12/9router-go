@@ -223,11 +223,12 @@ func (h *ChatHandler) handleAccountFallback(
 
 	var strat db.ProviderStrategy
 	affinityEligible := false
-	if h.Repo != nil {
-		if settings, sErr := h.Repo.GetSettings(); sErr == nil && settings != nil {
-			strat = connRotationStrategy(settings, provider)
-			affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy)
-		}
+	// The request's settings holder, not a fresh row read: the rotation
+	// strategy is one of the many consumers of the one settings read per
+	// request.
+	if settings := h.settingsForRequest(ctx); settings != nil {
+		strat = connRotationStrategy(settings, provider)
+		affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy)
 	}
 	// The rotation below stamps whichever row it reaches (selectByRecency) and
 	// persists that stamp, so an account parked until its Codex quota resets
@@ -269,13 +270,11 @@ func (h *ChatHandler) handleAccountFallback(
 	}
 
 	var seatBudgetMs int
-	if h.Repo != nil {
-		if settings, err := h.Repo.GetSettings(); err == nil && settings != nil {
-			seatBudgetMs = settings.SeatAttemptBudgetMs
-			if settings.ProviderOverrides != nil {
-				if ov, ok := settings.ProviderOverrides[provider]; ok && ov.SeatBudgetMs > 0 {
-					seatBudgetMs = ov.SeatBudgetMs
-				}
+	if settings := h.settingsForRequest(ctx); settings != nil {
+		seatBudgetMs = settings.SeatAttemptBudgetMs
+		if settings.ProviderOverrides != nil {
+			if ov, ok := settings.ProviderOverrides[provider]; ok && ov.SeatBudgetMs > 0 {
+				seatBudgetMs = ov.SeatBudgetMs
 			}
 		}
 	}
@@ -306,7 +305,7 @@ func (h *ChatHandler) handleAccountFallback(
 		// apiKey on the connection is valid.
 		acpOptional := provider == "agy-acp" && connData != nil
 		if apiKey == "" && !customJSONKeyOptional(connData) && !acpOptional {
-			providerCfg, pErr := h.getProviderConfig(provider, connData)
+			providerCfg, pErr := h.getProviderConfigCtx(ctx, provider, connData)
 			if pErr == nil && providerCfg.DefaultAPIKey != "" {
 				apiKey = providerCfg.DefaultAPIKey
 			} else {
@@ -750,33 +749,6 @@ type forwardRequestParams struct {
 	PrefixHash        string
 }
 
-// resolveExecutor returns the executor that owns a provider, falling back to
-// the Responses lane forwarder for a custom openai-compatible node.
-//
-// executor.Get is an exact map lookup, so a custom node — whose id is dynamic
-// ("openai-compatible-responses-<suffix>") — can never claim one. A node whose
-// stored apiType is "responses" therefore reached the generic chat forwarder,
-// which posts messages[] and nested tools to an endpoint that accepts only
-// input[] and flat tools ("function tool name is required"). The fallback is
-// consulted only when no registered executor matched, so codex, grok-cli, muse
-// and opencode* keep their own.
-func resolveExecutor(
-	provider, wireModel string,
-	cfg *providers.ProviderConfig,
-	claudeNative, upstreamClaude bool,
-) executor.Executor {
-	if exec := executor.Get(provider); exec != nil {
-		return exec
-	}
-	if claudeNative || upstreamClaude {
-		return nil
-	}
-	if executor.UpstreamSpeaksResponses(provider, wireModel, cfg) {
-		return executor.ForwardCompatibleResponses
-	}
-	return nil
-}
-
 // streamNoteWriter wraps an io.Writer and stamps each non-empty write with the
 // current time via note, so every streamed chunk is timed for gap/rate metrics.
 // A nil note is a no-op.
@@ -794,6 +766,34 @@ func (s *streamNoteWriter) Write(p []byte) (int, error) {
 		s.note(time.Now())
 	}
 	return n, err
+}
+
+// resolveExecutor returns the executor that owns a provider, falling back to
+// the Responses lane forwarder for a custom openai-compatible node.
+//
+// executorFor is an exact lookup, and a custom node's id is dynamic
+// ("openai-compatible-responses-<suffix>"), so no registered executor can
+// claim it. A node whose stored apiType is "responses" therefore reached the
+// generic chat forwarder, which posts messages[] and nested tools to an
+// endpoint that accepts only input[] and flat tools ("function tool name is
+// required"). The fallback is consulted only when no executor matched, so
+// codex, grok-cli, muse, opencode* and custom-JSON nodes keep their own.
+func resolveExecutor(
+	provider, wireModel string,
+	cfg *providers.ProviderConfig,
+	claudeNative, upstreamClaude bool,
+	connData *ConnectionData,
+) executor.Executor {
+	if exec := executorFor(provider, connData); exec != nil {
+		return exec
+	}
+	if claudeNative || upstreamClaude {
+		return nil
+	}
+	if executor.UpstreamSpeaksResponses(provider, wireModel, cfg) {
+		return executor.ForwardCompatibleResponses
+	}
+	return nil
 }
 
 func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
@@ -840,7 +840,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	body, wireModel, thinkingIntent := h.prepareInboundThinking(ctx, provider, model, body, f.Endpoint == "/v1/v1/messages" || f.Endpoint == "/v1/messages")
 	ctx = translator.WithUsageCapture(ctx)
 
-	providerCfg, err := h.getProviderConfig(provider, connData)
+	providerCfg, err := h.getProviderConfigCtx(ctx, provider, connData)
 	if err != nil {
 		return fmt.Errorf("get config for %s/%s: %w", provider, model, err)
 	}
@@ -940,7 +940,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// beta query, the OAuth cloaking and the beta-flag merge below.
 	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg)
 	compressStart := time.Now()
-	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative)
+	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative, provider, model)
 	compressDurMs := int(time.Since(compressStart).Milliseconds())
 	if compressDurMs <= 0 {
 		compressDurMs = 1
@@ -1197,6 +1197,17 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		// after every rewrite above so none of them can drop it.
 		pipedBody = h.applyCustomExtraBody(pipedBody, provider, wireModel)
 	}
+	// Hydrogen thinks by default and a small client max_tokens is consumed
+	// before any output — the OpenAI-compat endpoint answers empty with
+	// finish_reason=length. Floor it to the native lane's output floor (see
+	// EnsureOpenAIHydrogenOutputFloor). Gated on the wire the upstream speaks,
+	// not the client endpoint: a /v1/messages body was already converted to
+	// Chat above (claudeBodyForNonClaudeUpstream) and hits the same endpoint.
+	if providerCfg.IsGeminiOpenAICompat() {
+		if floored := translator.EnsureOpenAIHydrogenOutputFloor(pipedBody); floored != nil {
+			pipedBody = floored
+		}
+	}
 
 	// Strict pattern validation: strip regex lookarounds and malformed patterns
 	// that OpenAI, DeepSeek, and strict JSON Schema validators reject with HTTP 400.
@@ -1351,7 +1362,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		clientKey := requestKeyFromContext(ctx)
 		ctx = middleware.WithTokenSettler(ctx, func(actual int) {
 			if keyReserved && clientKey != nil {
-				if limit := h.RateLimiter.EffectiveTPM(h.rateLimitDefaults(), clientKey); limit > 0 {
+				if limit := h.RateLimiter.EffectiveTPM(ctx, h.rateLimitDefaults(), clientKey); limit > 0 {
 					h.RateLimiter.SettleTokenUsage(clientKey.ID, limit, reserved, actual)
 				}
 			}
@@ -1395,14 +1406,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// can see how much of the window this turn used.
 	injectContextHeaders(w, resolveContextBudget(ctx, provider, model, pipedBody))
 
-	// Custom JSON connections dispatch through their own executor; otherwise
-	// the registered executor owns the provider, and the Responses-lane
-	// fallback covers a custom openai-compatible node (parity #978).
-	exec := executorFor(provider, connData)
-	if exec == nil {
-		exec = resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude)
-	}
-	if exec != nil {
+	if exec := resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude, connData); exec != nil {
 		execReq := &executor.Request{
 			Ctx:          ctx,
 			Client:       httpClient,
@@ -1479,11 +1483,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		if rErr == nil && refreshedKey != "" && refreshedKey != apiKey {
 			log.Info("fallback", "reactive 401 token refresh success, retrying request", "conn", connectionID)
 			apiKey = NormalizeProviderToken(provider, refreshedKey)
-			exec := executorFor(provider, connData)
-			if exec == nil {
-				exec = resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude)
-			}
-			if exec != nil {
+			if exec := resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude, connData); exec != nil {
 				retryReq := &executor.Request{
 					Ctx:           ctx,
 					Client:        httpClient,
@@ -1821,10 +1821,12 @@ func isClientCanceled(ctx context.Context, err error) bool {
 	return false
 }
 
-// applyTokenSavers runs RTK compression and prompt injection on the request body.
-// claudeNative indicates the body is in Claude Messages format (endpoint
-// /v1/messages): system prompts must go to the top-level "system" field —
-// a role:"system" message is rejected by the Anthropic API.
+// applyTokenSavers runs RTK compression, cross-turn dedup, context
+// compaction and prompt injection on the request body. claudeNative indicates
+// the body is in Claude Messages format (endpoint /v1/messages): system
+// prompts must go to the top-level "system" field — a role:"system" message
+// is rejected by the Anthropic API. provider/model name the upstream that
+// will serve the request, which is what sizes the compaction budget.
 // false from compress/inject means nothing changed (or unparseable) — keep original, not a failure.
 // recordPersonaInjection books a persona prompt injection into the running
 // token totals.
@@ -1863,7 +1865,7 @@ func (h *ChatHandler) claudeCacheTTL() string {
 	return h.TokenSaver.ClaudeCacheTTL()
 }
 
-func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeNative bool) ([]byte, int, int, int) {
+func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeNative bool, provider, model string) ([]byte, int, int, int) {
 	// X-9Router-Token-Saver: off|0|false|bypass opts the whole request out of
 	// every token saver — RTK, Caveman, Ponytail, ADHD, Headroom, system prompt
 	// prefix/suffix — and the body is forwarded untouched with 0 tokens saved.
@@ -1940,6 +1942,42 @@ func (h *ChatHandler) applyTokenSavers(ctx context.Context, body []byte, claudeN
 	}
 	if h.TokenSaver.CavemanInputMode() {
 		if next, did := tokensaver.CompressInputMessages(out, h.TokenSaver.CavemanPreserveKeywords()); did {
+			out = next
+		}
+	}
+	// Context compaction ages the conversation: once the request outgrows the
+	// serving model's budget, tool outputs behind the protected head and tail
+	// fold into head/tail stubs. It runs after RTK and dedup, so what it
+	// stubs is the already-folded output, and before the persona prompts,
+	// which only append. An unknown window resolves to no budget and the pass
+	// is a no-op, so a model the catalogue does not size is never compacted.
+	if h.TokenSaver.CompactEnabled() {
+		window, _ := modelContextLimits(provider, model)
+		if next, res := tokensaver.CompactContextByBudget(out, tokensaver.CompactContextOptions{ModelContextWindow: window}); res.Compacted {
+			nextOrig := res.EstimatedBefore
+			nextSaved := nextOrig - res.EstimatedAfter
+			if nextSaved > 0 {
+				// Same cumulative accounting as RTK, dedup and headroom:
+				// the totals describe the body the provider is about to be
+				// billed for, not one stage's slice of it.
+				if nextOrig > origTokens {
+					origTokens = nextOrig
+				}
+				savedTokens += nextSaved
+				if origTokens > 0 {
+					savedPct = (savedTokens * 100) / origTokens
+				}
+				log.Info(
+					"token_saver", "compact aged old tool output",
+					"context_window", window,
+					"est_before", nextOrig,
+					"est_after", res.EstimatedAfter,
+					"outputs_stubbed", res.CompactedOutputs,
+					"saved_est", nextSaved,
+					"total_saved_est", savedTokens,
+					"saved_pct", fmt.Sprintf("%d%%", savedPct),
+				)
+			}
 			out = next
 		}
 	}
