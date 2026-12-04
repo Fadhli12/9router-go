@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	antigravityIDEVersion   = "2.35.2"
+	antigravityIDEVersion   = "2.38.0"
 	antigravityUABarePrefix = "antigravity/"
 	antigravityUAHubPrefix  = "antigravity/hub/"
 )
