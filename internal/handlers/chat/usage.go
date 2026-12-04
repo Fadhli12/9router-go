@@ -47,6 +47,77 @@ func (h *ChatHandler) shouldLogRequestDetail(ctx context.Context, isError bool) 
 
 var dailyUsageMu sync.Mutex
 
+// dailyUsageMemo caches the parsed daily aggregate for the date this process is
+// writing, guarded by the mutex that already serializes the per-request update.
+// Reading the row and decoding its JSON cost 23MB of the request path in the
+// measured rig (17.5MB of it the single row read), once per request, for a row
+// that this process's own writes are what change.
+//
+// It is a cache, not the source of truth: every write goes through to the
+// database, a write failure drops the memo so the next request re-reads instead
+// of merging onto a row the database never accepted, and the entry expires
+// after dailyUsageMemoTTL so a second process writing the same day still
+// converges. That widens the read-modify-write window a concurrent writer can
+// lose from one read latency to the TTL; the retention rollup never writes a
+// day that already has a row, so the live day is the only one this touches.
+var (
+	dailyUsageMemoDateKey string
+	dailyUsageMemoData    map[string]any
+	dailyUsageMemoAt      time.Time
+)
+
+// dailyUsageMemoTTL bounds how long the memo may answer before the row is
+// re-read. A var so tests can compress it.
+var dailyUsageMemoTTL = time.Second
+
+// readDailyUsageForUpdate returns the daily row to merge increments into: from
+// the memo when it is fresh, from the database otherwise. Callers hold
+// dailyUsageMu.
+func (h *ChatHandler) readDailyUsageForUpdate(dateKey string) map[string]any {
+	if dailyUsageMemoData != nil && dailyUsageMemoDateKey == dateKey &&
+		time.Since(dailyUsageMemoAt) < dailyUsageMemoTTL {
+		return dailyUsageMemoData
+	}
+	existing, err := h.Repo.GetUsageDaily(dateKey)
+	if err != nil {
+		// An unreadable row starts the merge empty, exactly as the uncached
+		// path did with the "" the error handed it, and it is not memoized: a
+		// transient read failure must not cache an empty day.
+		return make(map[string]any)
+	}
+	memo := parseDailyData(existing)
+	dailyUsageMemoDateKey = dateKey
+	dailyUsageMemoData = memo
+	dailyUsageMemoAt = time.Now()
+	return memo
+}
+
+// writeDailyUsageForUpdate writes the merged row and re-seats the memo on it.
+// A failed write drops the memo. Callers hold dailyUsageMu.
+func (h *ChatHandler) writeDailyUsageForUpdate(dateKey string, data map[string]any) {
+	dataJSON, err := json.Marshal(data)
+	if err != nil {
+		log.Error("usage", "marshal daily usage failed", "error", err)
+		return
+	}
+	if err := h.Repo.UpsertUsageDaily(dateKey, string(dataJSON)); err != nil {
+		log.Error("usage", "upsert daily usage failed", "error", err)
+		dropDailyUsageMemo()
+		return
+	}
+	dailyUsageMemoDateKey = dateKey
+	dailyUsageMemoData = data
+	dailyUsageMemoAt = time.Now()
+}
+
+// dropDailyUsageMemo forces the next read to hit the database. Tests call it to
+// isolate one case from the memo a previous case left behind.
+func dropDailyUsageMemo() {
+	dailyUsageMemoDateKey = ""
+	dailyUsageMemoData = nil
+	dailyUsageMemoAt = time.Time{}
+}
+
 const maxPersistedErrorLen = 512
 
 // LogFailure persists a bounded, credential-free diagnostic for a failed or
@@ -331,20 +402,25 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	})
 	metaJSON := fmt.Sprintf(`{"provider":"%s","model":"%s","connectionId":"%s"}`, info.Provider, info.Model, info.ConnectionID)
 
-	usageKVs := []any{
-		"provider", info.Provider, "model", info.Model,
-		"prompt", usage.PromptTokens, "completion", usage.CompletionTokens, "cached", cachedTokens,
-		"cache_creation", cacheCreationTokens, "cache_creation_5m", usage.CacheCreation5mInputTokens,
-		"cache_creation_1h", usage.CacheCreation1hInputTokens,
-		"ttft_ms", ttftMs, "latency_ms", latencyMs, "cost", cost,
+	// Built only when an Info line will actually be emitted: at LOG_LEVEL=error
+	// — the level most deployments run at — the slice, the two metric calls and
+	// the formatted compression summary were all discarded by shouldLog.
+	if log.InfoEnabled() {
+		usageKVs := []any{
+			"provider", info.Provider, "model", info.Model,
+			"prompt", usage.PromptTokens, "completion", usage.CompletionTokens, "cached", cachedTokens,
+			"cache_creation", cacheCreationTokens, "cache_creation_5m", usage.CacheCreation5mInputTokens,
+			"cache_creation_1h", usage.CacheCreation1hInputTokens,
+			"ttft_ms", ttftMs, "latency_ms", latencyMs, "cost", cost,
+		}
+		if metrics != nil {
+			usageKVs = append(usageKVs, "tok_per_sec", metrics.TokPerSec(), "max_gap_ms", metrics.MaxGapMs)
+		}
+		if info.SavedTokens > 0 {
+			usageKVs = append(usageKVs, "compressed", fmt.Sprintf("%d->%d (%d%% saved)", info.OriginalInputTokens, info.OriginalInputTokens-info.SavedTokens, info.SavedPercent))
+		}
+		log.Info("usage", "logged", append(usageKVs, info.ConnIdentityKV()...)...)
 	}
-	if metrics != nil {
-		usageKVs = append(usageKVs, "tok_per_sec", metrics.TokPerSec(), "max_gap_ms", metrics.MaxGapMs)
-	}
-	if info.SavedTokens > 0 {
-		usageKVs = append(usageKVs, "compressed", fmt.Sprintf("%d->%d (%d%% saved)", info.OriginalInputTokens, info.OriginalInputTokens-info.SavedTokens, info.SavedPercent))
-	}
-	log.Info("usage", "logged", append(usageKVs, info.ConnIdentityKV()...)...)
 
 	// Reconcile the limiter's TPM reservation against what the turn actually
 	// cost. Without this the bucket is charged an estimate forever: a key whose
@@ -380,14 +456,19 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	usageConnID, usageAPIKey, usageEndpoint := info.ConnectionID, info.APIKey, info.Endpoint
 	usagePrompt, usageCompletion := usage.PromptTokens, usage.CompletionTokens
 	usageTotal := totalTokens
-	enqueueUsageWrite(func() {
-		if repo == nil {
-			return
-		}
-		if err := repo.InsertUsageHistory(usageProvider, usageModel, usageConnID, maskAPIKey(usageAPIKey), usageEndpoint, usagePrompt, usageCompletion, cost, "success", usageTotal, metaJSON, tokensJSON, clientKey); err != nil {
-			log.Error("usage", "insert failed", "error", err)
-		}
-	})
+	// The request's rows go into one bundle and one transaction. The detail row
+	// is filled in below when detail logging is on; without it the bundle is a
+	// history row alone, which is what a logs-off deployment writes anyway.
+	// A pointer, not a value: the detail row below is filled in after this
+	// enqueue, and the job must see it. Both writes stay in the same job, so the
+	// bundle is fully built before the worker runs it.
+	bundle := &db.UsageBundleWrite{
+		Provider: usageProvider, Model: usageModel, ConnectionID: usageConnID,
+		APIKey: maskAPIKey(usageAPIKey), Endpoint: usageEndpoint,
+		PromptTokens: usagePrompt, CompletionTkns: usageCompletion,
+		Cost: cost, Status: "success", TotalTokens: usageTotal,
+		Meta: metaJSON, TokensJSON: tokensJSON, ClientKey: clientKey,
+	}
 
 	// Prometheus mirrors the row that was just inserted: a request is counted
 	// once, labelled with the provider/model the usage row names, and never
@@ -437,19 +518,23 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	var loopWarning string
 	reqMsgs := extractMessagesForLogging(openaiReq.Messages)
 
-	tokensMap := map[string]int{
-		"prompt_tokens":               usage.PromptTokens,
-		"completion_tokens":           usage.CompletionTokens,
-		"cached_tokens":               cachedTokens,
-		"cache_creation_input_tokens": cacheCreationTokens,
-		"reasoning_tokens":            usage.ReasoningTokens(),
+	// The five base keys are always stored, zero included; the rest stay zero
+	// unless the upstream or the compressor reported them, which the omitzero
+	// tags turn into absence — the same shape the map's conditional inserts gave.
+	tokensMap := requestDetailTokens{
+		PromptTokens:          usage.PromptTokens,
+		CompletionTokens:      usage.CompletionTokens,
+		CachedTokens:          cachedTokens,
+		CacheCreationInTokens: cacheCreationTokens,
+		ReasoningTokens:       usage.ReasoningTokens(),
 	}
-	addCacheCreationSplit(tokensMap, usage)
+	tokensMap.CacheCreation5mIn = usage.CacheCreation5mInputTokens
+	tokensMap.CacheCreation1hIn = usage.CacheCreation1hInputTokens
 	if info.SavedTokens > 0 {
-		tokensMap["original_input_tokens"] = info.OriginalInputTokens
-		tokensMap["compressed_input_tokens"] = info.OriginalInputTokens - info.SavedTokens
-		tokensMap["saved_tokens"] = info.SavedTokens
-		tokensMap["saved_percent"] = info.SavedPercent
+		tokensMap.OriginalInputTokens = info.OriginalInputTokens
+		tokensMap.CompressedInputTokens = info.OriginalInputTokens - info.SavedTokens
+		tokensMap.SavedTokens = info.SavedTokens
+		tokensMap.SavedPercent = info.SavedPercent
 	}
 
 	startedAtUsage := info.StartedAt
@@ -457,63 +542,70 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		startedAtUsage = now.Add(-time.Duration(latencyMs) * time.Millisecond)
 	}
 
-	detailPayload := map[string]any{
-		"id":             reqID,
-		"provider":       info.Provider,
-		"model":          info.Model,
-		"requestedModel": info.RequestedModel,
-		"connectionId":   info.ConnectionID,
-		"connName":       info.ConnName,
-		"connEmail":      info.ConnEmail,
-		"account":        info.AccountLabel(),
-		"apiKey":         maskAPIKey(info.APIKey),
-		"combo":          info.ComboName,
-		"protocol":       info.Protocol,
-		"cacheSource":    info.CacheSource,
-		"status":         "success",
-		"timestamp":      now.Format("2006-01-02T15:04:05.000Z"),
-		"startedAt":      startedAtUsage.Format("2006-01-02T15:04:05.000Z"),
-		"endedAt":        now.Format("2006-01-02T15:04:05.000Z"),
-		"latency":        map[string]int64{"ttft": ttftMs, "total": latencyMs},
-		"tokens":         tokensMap,
-		"cost":           cost,
-		"request":        map[string]any{"messages": reqMsgs},
-		"response":       map[string]any{"content": respContent},
+	row := requestDetailRow{
+		ID:             reqID,
+		Provider:       info.Provider,
+		Model:          info.Model,
+		RequestedModel: info.RequestedModel,
+		ConnectionID:   info.ConnectionID,
+		ConnName:       info.ConnName,
+		ConnEmail:      info.ConnEmail,
+		Account:        info.AccountLabel(),
+		APIKey:         maskAPIKey(info.APIKey),
+		Combo:          info.ComboName,
+		Protocol:       info.Protocol,
+		CacheSource:    info.CacheSource,
+		Status:         "success",
+		Timestamp:      now.Format("2006-01-02T15:04:05.000Z"),
+		StartedAt:      startedAtUsage.Format("2006-01-02T15:04:05.000Z"),
+		EndedAt:        now.Format("2006-01-02T15:04:05.000Z"),
+		Latency:        requestDetailLatency{Ttft: ttftMs, Total: latencyMs},
+		Tokens:         tokensMap,
+		Cost:           cost,
+		Response:       requestDetailResponse{Content: collapseOversizedDataURLForLog(respContent)},
 	}
+	row.Request.Messages = reqMsgs
 	if len(findings) > 0 {
-		detailPayload["anomalies"] = findings
+		row.Anomalies = findings
 		loopWarning = findings[0].Message
 	}
 	if rec := FallbackAttemptRecorderFrom(ctx); rec != nil {
 		if attempts := rec.Snapshot(); len(attempts) > 0 {
-			detailPayload["attempts"] = attempts
+			row.Attempts = attempts
 		}
 	}
 	// The settings read decides the row's fate: the mask runs only when a row
 	// will actually be written, so "off"/"errors_only" on a success pays no
 	// scan for a payload that is never stored. The row goes to disk, so a
-	// credential the client pasted is masked out of it before the marshal.
+	// credential the client pasted is masked out of it before the write.
 	logDetail := h.shouldLogRequestDetail(ctx, false)
-	if logDetail {
-		detailPayload = redactStoredSecrets(detailPayload)
-	}
-	reqData, err := json.Marshal(detailPayload)
+	reqData, err := json.Marshal(row)
 	if err != nil {
 		log.Error("usage", "marshal request detail failed", "error", err)
 		return
 	}
+	if logDetail {
+		if masked, changed := redactStoredDetailBytes(reqData); changed {
+			reqData = masked
+		}
+	}
 	// Only the write leaves.
 	if logDetail {
-		detailRepo := h.Repo
-		detailID, detailProvider := reqID, info.Provider
-		detailModel, detailConn := info.Model, info.ConnectionID
-		detailData := string(reqData)
-		enqueueUsageWrite(func() {
-			if err := detailRepo.InsertRequestDetail(detailID, detailProvider, detailModel, detailConn, "success", detailData); err != nil {
-				log.Error("usage", "insert request detail failed", "error", err)
-			}
-		})
+		bundle.DetailID, bundle.DetailData = reqID, string(reqData)
 	}
+
+	// Enqueued here, after the detail fields are set: the async worker runs a
+	// job inline when the writer is in synchronous mode (tests, and the
+	// deploy-time switch), so a bundle enqueued earlier would land without the
+	// detail row beside it.
+	enqueueUsageWrite(func() {
+		if repo == nil {
+			return
+		}
+		if err := repo.WriteUsageBundle(*bundle); err != nil {
+			log.Error("usage", "insert failed", "error", err)
+		}
+	})
 
 	dailyProvider, dailyModel, dailyEndpoint := info.Provider, info.Model, info.Endpoint
 	dailyConn, dailyAPIKey := info.ConnectionID, info.APIKey
@@ -538,7 +630,7 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 }
 
 // extractRequestMessages extracts truncated messages from the request body for logging.
-func extractRequestMessages(body []byte) []map[string]string {
+func extractRequestMessages(body []byte) []loggedMessage {
 	var req translator.OpenAIRequest
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil
@@ -546,21 +638,21 @@ func extractRequestMessages(body []byte) []map[string]string {
 	return extractMessagesForLogging(req.Messages)
 }
 
-func extractMessagesForLogging(messages []translator.OpenAIMessage) []map[string]string {
+func extractMessagesForLogging(messages []translator.OpenAIMessage) []loggedMessage {
 	if len(messages) == 0 {
 		return nil
 	}
-	msgs := make([]map[string]string, 0, len(messages))
+	msgs := make([]loggedMessage, 0, len(messages))
 	for _, m := range messages {
 		content := extractContent(m.Content)
 		content = truncateDetailText(content, constants.MaxMessageContentLen, "...")
-		entry := map[string]string{"role": m.Role, "content": content}
+		entry := loggedMessage{Role: m.Role, Content: content}
 		if len(m.ToolCalls) > 0 {
 			names := make([]string, 0, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
 				names = append(names, toolCallSignature(tc.Function.Name, tc.Function.Arguments))
 			}
-			entry["tool_calls"] = strings.Join(names, ",")
+			entry.ToolCalls = strings.Join(names, ",")
 		}
 		msgs = append(msgs, entry)
 	}
@@ -710,9 +802,7 @@ func (h *ChatHandler) upsertDailyUsage(provider, model, endpoint, connectionID, 
 	defer dailyUsageMu.Unlock()
 
 	dateKey := time.Now().UTC().Format("2006-01-02")
-	existing, _ := h.Repo.GetUsageDaily(dateKey)
-
-	data := parseDailyData(existing)
+	data := h.readDailyUsageForUpdate(dateKey)
 
 	data["requests"] = getJSONInt(data, "requests") + 1
 	data["promptTokens"] = getJSONInt(data, "promptTokens") + promptTokens
@@ -829,14 +919,7 @@ func (h *ChatHandler) upsertDailyUsage(provider, model, endpoint, connectionID, 
 	providers[provider] = pd
 	data["providers"] = providers
 
-	dataJSON, err := json.Marshal(data)
-	if err != nil {
-		log.Error("usage", "marshal daily usage failed", "error", err)
-		return
-	}
-	if err := h.Repo.UpsertUsageDaily(dateKey, string(dataJSON)); err != nil {
-		log.Error("usage", "upsert daily usage failed", "error", err)
-	}
+	h.writeDailyUsageForUpdate(dateKey, data)
 }
 
 // parseDailyData parses an existing daily JSON string into a mutable map.
@@ -851,21 +934,31 @@ func parseDailyData(raw string) map[string]any {
 	return m
 }
 
-// getJSONInt extracts an int from a JSON map (stored as float64 after unmarshal).
+// getJSONInt extracts an int from a JSON map. Straight from a parse the value is
+// float64; an increment this same code wrote back into the memo's map is an int,
+// and the memo keeps that map across requests where a re-parse per request used
+// to normalise every value back to float64. Reading only float64 here froze
+// every counter at its first increment, so both are read.
 func getJSONInt(m map[string]any, key string) int {
-	if v, ok := m[key]; ok {
-		if n, ok := v.(float64); ok {
-			return int(n)
-		}
+	switch v := m[key].(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	case int64:
+		return int(v)
 	}
 	return 0
 }
 
 func getJSONFloat(m map[string]any, key string) float64 {
-	if v, ok := m[key]; ok {
-		if n, ok := v.(float64); ok {
-			return n
-		}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
 	}
 	return 0
 }
@@ -988,8 +1081,7 @@ func (h *ChatHandler) upsertDailyUsageError(provider, model, endpoint, connectio
 	dailyUsageMu.Lock()
 	defer dailyUsageMu.Unlock()
 	dateKey := time.Now().UTC().Format("2006-01-02")
-	existing, _ := h.Repo.GetUsageDaily(dateKey)
-	data := parseDailyData(existing)
+	data := h.readDailyUsageForUpdate(dateKey)
 	data["requests"] = getJSONInt(data, "requests") + 1
 	data["totalRequests"] = getJSONInt(data, "totalRequests") + 1
 	data["errors"] = getJSONInt(data, "errors") + 1
@@ -1015,9 +1107,5 @@ func (h *ChatHandler) upsertDailyUsageError(provider, model, endpoint, connectio
 	byModel[modelKey] = mm
 	data["byModel"] = byModel
 
-	updatedJSON, err := json.Marshal(data)
-	if err != nil {
-		return
-	}
-	_ = h.Repo.UpsertUsageDaily(dateKey, string(updatedJSON))
+	h.writeDailyUsageForUpdate(dateKey, data)
 }

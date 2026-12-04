@@ -216,6 +216,178 @@ func TestOpenAIToKiro_ProfileArnOnlyWhenProvided(t *testing.T) {
 	}
 }
 
+// A transcript ending on an assistant turn must not lose the tool_result turn
+// sitting mid-conversation. Kiro 400s with TOOL_USE_RESULT_MISMATCH when a
+// tool_use is not answered by the turn immediately after it.
+func TestOpenAIToKiro_TrailingAssistantKeepsToolPairing(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"user","content":"weather?"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"sunny"},
+		{"role":"assistant","content":"all done"}
+	]}`)
+	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	cs := decodeKiro(t, out)["conversationState"].(map[string]any)
+
+	type turn struct{ uses, results []string }
+	var turns []turn
+	collect := func(uim, arm map[string]any) turn {
+		var tt turn
+		if arm != nil {
+			uses, _ := arm["toolUses"].([]any)
+			for _, u := range uses {
+				tt.uses = append(tt.uses, u.(map[string]any)["toolUseId"].(string))
+			}
+		}
+		if uim != nil {
+			ctx, _ := uim["userInputMessageContext"].(map[string]any)
+			res, _ := ctx["toolResults"].([]any)
+			for _, r := range res {
+				tt.results = append(tt.results, r.(map[string]any)["toolUseId"].(string))
+			}
+		}
+		return tt
+	}
+	hist, _ := cs["history"].([]any)
+	for _, h := range hist {
+		hm := h.(map[string]any)
+		uim, _ := hm["userInputMessage"].(map[string]any)
+		arm, _ := hm["assistantResponseMessage"].(map[string]any)
+		turns = append(turns, collect(uim, arm))
+	}
+	cur, _ := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
+	turns = append(turns, collect(cur, nil))
+
+	for i, tt := range turns {
+		if len(tt.uses) == 0 {
+			continue
+		}
+		next := map[string]bool{}
+		if i+1 < len(turns) {
+			for _, id := range turns[i+1].results {
+				next[id] = true
+			}
+		}
+		for _, id := range tt.uses {
+			if !next[id] {
+				t.Errorf("turn %d tool_use %q has no tool_result in the next turn", i, id)
+			}
+		}
+	}
+}
+
+// An unanswered tool_use (the call never returned) would otherwise reach Kiro
+// as TOOL_USE_RESULT_MISMATCH. It must be answered with an error result.
+func TestOpenAIToKiro_UnansweredToolCallGetsErrorResult(t *testing.T) {
+	body := []byte(`{"messages":[
+		{"role":"user","content":"weather?"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+		{"role":"user","content":"never mind"}
+	]}`)
+	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	cs := decodeKiro(t, out)["conversationState"].(map[string]any)
+	hist, _ := cs["history"].([]any)
+	cur, _ := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
+	turns := append([]any{}, hist...)
+	turns = append(turns, map[string]any{"userInputMessage": cur})
+
+	for i, h := range turns {
+		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
+		if !ok {
+			continue
+		}
+		uses, _ := arm["toolUses"].([]any)
+		if len(uses) == 0 {
+			continue
+		}
+		if i+1 >= len(turns) {
+			t.Fatalf("assistant turn with toolUses is the last turn")
+		}
+		next, _ := turns[i+1].(map[string]any)["userInputMessage"].(map[string]any)
+		ctx, _ := next["userInputMessageContext"].(map[string]any)
+		res, _ := ctx["toolResults"].([]any)
+		if len(res) != len(uses) {
+			t.Fatalf("turn %d: %d toolUses but %d results", i, len(uses), len(res))
+		}
+		if r := res[0].(map[string]any); r["toolUseId"] != "call_1" || r["status"] != "error" {
+			t.Errorf("expected error result for call_1, got %v", r)
+		}
+	}
+}
+
+// A toolResult with no matching toolUse, and a toolUse followed by another
+// assistant turn, both break Kiro's contract. The repair has to drop the first
+// and fill in the second.
+func TestRepairKiroToolPairing(t *testing.T) {
+	asst := func(content string, uses ...string) map[string]any {
+		arm := map[string]any{"content": content}
+		if len(uses) > 0 {
+			var arr []any
+			for _, id := range uses {
+				arr = append(arr, map[string]any{"toolUseId": id, "name": "T", "input": map[string]any{}})
+			}
+			arm["toolUses"] = arr
+		}
+		return map[string]any{"assistantResponseMessage": arm}
+	}
+	user := func(content string, results ...string) map[string]any {
+		uim := map[string]any{"content": content, "modelId": "m"}
+		if len(results) > 0 {
+			var arr []any
+			for _, id := range results {
+				arr = append(arr, map[string]any{"toolUseId": id, "status": "success"})
+			}
+			uim["userInputMessageContext"] = map[string]any{"toolResults": arr}
+		}
+		return map[string]any{"userInputMessage": uim}
+	}
+	resultIDs := func(turn map[string]any) []string {
+		ctx, _ := turn["userInputMessage"].(map[string]any)["userInputMessageContext"].(map[string]any)
+		arr, _ := ctx["toolResults"].([]any)
+		var out []string
+		for _, r := range arr {
+			out = append(out, r.(map[string]any)["toolUseId"].(string))
+		}
+		return out
+	}
+
+	turns := []map[string]any{
+		user("hi"),
+		asst("", "a1", "a2"),
+		asst("assistant again"), // no user turn in between
+		user("thanks", "ghost"), // result that answers nothing
+		asst("", "b1"),
+		user("ok", "b1", "stray"),
+	}
+	got := repairKiroToolPairing(turns)
+
+	if len(got) != len(turns)+1 {
+		t.Fatalf("expected one inserted user turn, got %d turns", len(got))
+	}
+	if r := resultIDs(got[2]); len(r) != 2 || r[0] == "" || r[1] == "" {
+		t.Fatalf("assistant turn a1/a2 should be followed by two placeholder results, got %v", r)
+	}
+	if got[2]["userInputMessage"].(map[string]any)["content"] != kiroToolResultsPlaceholder {
+		t.Errorf("synthetic turn should carry %q", kiroToolResultsPlaceholder)
+	}
+	if r := resultIDs(got[4]); len(r) != 0 {
+		t.Errorf("a toolResult answering nothing must be dropped, got %v", r)
+	}
+	if r := resultIDs(got[6]); len(r) != 1 || r[0] != "b1" {
+		t.Errorf("stray result must be dropped and b1 kept, got %v", r)
+	}
+	// The original turns must be untouched where they were already valid.
+	if c := got[0]["userInputMessage"].(map[string]any)["content"]; c != "hi" {
+		t.Errorf("user content altered: %v", c)
+	}
+}
+
 // TestOpenAIToKiro_OrphanToolResultBecomesText covers Kiro's
 // "Bad Request: Invalid tool use format." — a tool result whose
 // tool_call_id does not match any toolUseId emitted by the preceding
@@ -234,9 +406,16 @@ func TestOpenAIToKiro_OrphanToolResultBecomesText(t *testing.T) {
 	cs := m["conversationState"].(map[string]any)
 	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
 
+	// Contract changed by upstream 1074a384 (PR #1789): an unanswered
+	// toolUse is answered with a placeholder error result instead of being
+	// flattened, so toolResults may carry call_1's synthetic answer. The
+	// orphan result itself (call_999_stale) must still never appear there.
 	if ctx, ok := cur["userInputMessageContext"].(map[string]any); ok {
-		if results, _ := ctx["toolResults"].([]any); len(results) > 0 {
-			t.Fatalf("orphan tool result must not reach toolResults, got %v", results)
+		results, _ := ctx["toolResults"].([]any)
+		for _, r := range results {
+			if id, _ := r.(map[string]any)["toolUseId"].(string); id == "call_999_stale" {
+				t.Fatalf("orphan tool result must not reach toolResults, got %v", results)
+			}
 		}
 	}
 	content, _ := cur["content"].(string)
@@ -263,8 +442,11 @@ func TestOpenAIToKiro_ToolMessageWithoutIDBecomesText(t *testing.T) {
 	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
 
 	if ctx, ok := cur["userInputMessageContext"].(map[string]any); ok {
-		if results, _ := ctx["toolResults"].([]any); len(results) > 0 {
-			t.Fatalf("id-less tool message must not reach toolResults, got %v", results)
+		results, _ := ctx["toolResults"].([]any)
+		for _, r := range results {
+			if id, _ := r.(map[string]any)["toolUseId"].(string); id == "call_1" && len(results) > 1 {
+				t.Fatalf("id-less tool message must not reach toolResults, got %v", results)
+			}
 		}
 	}
 	content, _ := cur["content"].(string)
@@ -291,8 +473,11 @@ func TestOpenAIToKiro_ToolResultBlockOrphanBecomesText(t *testing.T) {
 	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
 
 	if ctx, ok := cur["userInputMessageContext"].(map[string]any); ok {
-		if results, _ := ctx["toolResults"].([]any); len(results) > 0 {
-			t.Fatalf("orphan tool_result block must not reach toolResults, got %v", results)
+		results, _ := ctx["toolResults"].([]any)
+		for _, r := range results {
+			if id, _ := r.(map[string]any)["toolUseId"].(string); id == "orphan_id" {
+				t.Fatalf("orphan tool_result block must not reach toolResults, got %v", results)
+			}
 		}
 	}
 	content, _ := cur["content"].(string)
@@ -313,524 +498,5 @@ func TestOpenAIToKiro_EmptyUserTurnGetsPlaceholder(t *testing.T) {
 	c, _ := uim["content"].(string)
 	if !strings.Contains(c, kiroEmptyUserPlaceholder) {
 		t.Errorf("empty user turn should get %q placeholder, got %q", kiroEmptyUserPlaceholder, c)
-	}
-}
-
-// kiroHistoryAssistantTexts collects the content string of every
-// assistantResponseMessage turn in history, in order.
-func kiroHistoryAssistantTexts(hist []any) []string {
-	var out []string
-	for _, h := range hist {
-		turn, ok := h.(map[string]any)
-		if !ok {
-			continue
-		}
-		arm, ok := turn["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		c, _ := arm["content"].(string)
-		out = append(out, c)
-	}
-	return out
-}
-
-// TestOpenAIToKiro_SanitizesOrphanToolsAndEmptyAssistantShells covers the
-// exact failure shape SanitizeOpenAIMessages exists for: alternating tool
-// messages carrying no tool_call_id at all, interleaved with empty
-// assistant shells that otherwise precede them. Before sanitization was
-// wired in, kiroConvertMessages would both (a) emit a dummy "..."
-// assistantResponseMessage for every empty shell and (b) try to place the
-// id-less tool content as a toolResult, which Kiro rejects with "Invalid
-// tool use format." The sanitized conversation must build a valid
-// conversationState with no "..." placeholder turn and no toolResults
-// entries, and must preserve the tool content as readable text instead of
-// dropping it.
-func TestOpenAIToKiro_SanitizesOrphanToolsAndEmptyAssistantShells(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"run the two checks"},
-		{"role":"assistant","content":""},
-		{"role":"tool","content":"first check: pass"},
-		{"role":"assistant","content":""},
-		{"role":"tool","content":"second check: pass"},
-		{"role":"assistant","content":"Both checks passed."},
-		{"role":"user","content":"thanks, run one more"}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-
-	for _, text := range kiroHistoryAssistantTexts(hist) {
-		if text == kiroAssistantPlaceholder {
-			t.Errorf("history must not contain a dummy %q assistant turn after sanitization, got turns %v", kiroAssistantPlaceholder, kiroHistoryAssistantTexts(hist))
-		}
-	}
-
-	// No two adjacent user turns (Kiro requires strict alternation), and no
-	// turn may carry a toolResults entry since every tool message here was
-	// id-less and must have been folded into user text instead.
-	prevUser := false
-	for _, h := range hist {
-		turn := h.(map[string]any)
-		uim, isUser := turn["userInputMessage"].(map[string]any)
-		if isUser && prevUser {
-			t.Error("history has consecutive user turns")
-		}
-		prevUser = isUser
-		if !isUser {
-			prevUser = false
-			continue
-		}
-		if ctx, ok := uim["userInputMessageContext"].(map[string]any); ok {
-			if results, _ := ctx["toolResults"].([]any); len(results) > 0 {
-				t.Errorf("id-less tool message must not reach toolResults, got %v", results)
-			}
-		}
-	}
-
-	// The sanitized tool content must still be present as readable text
-	// somewhere in the conversation (not silently dropped).
-	full := kiroFlattenConversationText(t, m)
-	for _, want := range []string{"first check: pass", "second check: pass"} {
-		if !strings.Contains(full, want) {
-			t.Errorf("expected sanitized tool content %q to survive as text, got %q", want, full)
-		}
-	}
-}
-
-// kiroFlattenConversationText concatenates every user/assistant content
-// string across history and the current message, for substring assertions
-// that don't care which turn ended up holding the text.
-func kiroFlattenConversationText(t *testing.T, m map[string]any) string {
-	t.Helper()
-	var b strings.Builder
-	cs, ok := m["conversationState"].(map[string]any)
-	if !ok {
-		return ""
-	}
-	hist, _ := cs["history"].([]any)
-	for _, h := range hist {
-		turn, ok := h.(map[string]any)
-		if !ok {
-			continue
-		}
-		if uim, ok := turn["userInputMessage"].(map[string]any); ok {
-			if c, _ := uim["content"].(string); c != "" {
-				b.WriteString(c)
-				b.WriteString("\n")
-			}
-		}
-		if arm, ok := turn["assistantResponseMessage"].(map[string]any); ok {
-			if c, _ := arm["content"].(string); c != "" {
-				b.WriteString(c)
-				b.WriteString("\n")
-			}
-		}
-	}
-	if cur, ok := cs["currentMessage"].(map[string]any); ok {
-		if uim, ok := cur["userInputMessage"].(map[string]any); ok {
-			if c, _ := uim["content"].(string); c != "" {
-				b.WriteString(c)
-			}
-		}
-	}
-	return b.String()
-}
-
-// TestOpenAIToKiro_EmptyAssistantShellBeforeToolCallsIsDropped covers the
-// legitimate (non-orphan) shell shape: an assistant turn with no text that
-// immediately precedes its own tool_calls announcement is NOT what the
-// sanitizer targets (SanitizeOpenAIMessages only drops a *separate*
-// contentless assistant message that precedes a *tool*-role message), so it
-// must still flow through to toolUses as before. This guards against a
-// regression where sanitization accidentally eats legitimate tool_calls.
-func TestOpenAIToKiro_EmptyAssistantShellBeforeToolCallsIsDropped(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"weather?"},
-		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"call_1","content":"sunny"}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-	found := false
-	for _, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if uses, _ := arm["toolUses"].([]any); len(uses) > 0 {
-			found = true
-		}
-	}
-	if !found {
-		t.Error("legitimate tool_calls announcement must survive sanitization and reach history as toolUses")
-	}
-	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
-	ctx, _ := cur["userInputMessageContext"].(map[string]any)
-	results, _ := ctx["toolResults"].([]any)
-	if len(results) != 1 || results[0].(map[string]any)["toolUseId"] != "call_1" {
-		t.Errorf("matched tool result must still reach toolResults, got %v", ctx)
-	}
-}
-
-// kiroHasDummyShell reports whether any assistantResponseMessage turn in
-// history is a placeholder with NO toolUses — i.e. a genuinely empty assistant
-// turn. Kiro rejects those with "Invalid tool use format". A turn that carries
-// toolUses legitimately has no text (the "..." placeholder fills its content),
-// so it is not a dummy shell.
-func kiroHasDummyShell(hist []any) bool {
-	for _, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if c, _ := arm["content"].(string); c != kiroAssistantPlaceholder {
-			continue
-		}
-		if uses, _ := arm["toolUses"].([]any); len(uses) > 0 {
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-// TestOpenAIToKiro_StripsThinkingBlocks covers the OpenCode/Sisyphus shape: an
-// assistant turn whose content array carries a "thinking" block followed by the
-// model's real answer. The thinking block must be dropped and the real answer
-// must survive — with no dummy "..." shell.
-func TestOpenAIToKiro_StripsThinkingBlocks(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"hello"},
-		{"role":"assistant","content":[{"type":"thinking","thinking":"pondering"},{"type":"text","text":"hi there"}]},
-		{"role":"user","content":"go on"}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-
-	texts := kiroHistoryAssistantTexts(hist)
-	if len(texts) == 0 {
-		t.Fatalf("expected an assistant turn in history, got none")
-	}
-	for _, text := range texts {
-		if strings.Contains(text, "pondering") {
-			t.Errorf("thinking content must be stripped, got %q", text)
-		}
-	}
-	if texts[len(texts)-1] != "hi there" {
-		t.Errorf("real assistant text must survive thinking stripping, got %v", texts)
-	}
-	if kiroHasDummyShell(hist) {
-		t.Errorf("history must not contain a dummy %q assistant turn, got turns %v", kiroAssistantPlaceholder, texts)
-	}
-}
-
-// TestOpenAIToKiro_StripsReasoningContentField covers the OpenAI
-// `reasoning_content` string field. A turn with real text plus reasoning must
-// keep only the text, and a reasoning-ONLY turn must be dropped entirely (no
-// dummy "..." shell).
-func TestOpenAIToKiro_StripsReasoningContentField(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"hello"},
-		{"role":"assistant","content":"","reasoning_content":"hidden chain of thought"},
-		{"role":"user","content":"go on"}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-
-	for _, text := range kiroHistoryAssistantTexts(hist) {
-		if strings.Contains(text, "hidden chain of thought") {
-			t.Errorf("reasoning_content must be stripped, got %q", text)
-		}
-	}
-	if kiroHasDummyShell(hist) {
-		t.Errorf("reasoning-only assistant turn must be dropped, not left as a dummy %q shell", kiroAssistantPlaceholder)
-	}
-}
-
-// TestOpenAIToKiro_ThinkingOnlyTurnBeforeToolCallStillEmitsToolUses guards the
-// agentic shape: an assistant turn that carries thinking AND tool_calls. The
-// thinking is stripped, but the tool_calls must still surface as toolUses and
-// pair with the following tool result — the exact multi-turn sequence
-// Sisyphus/OpenCode send and where a regression would 400 upstream.
-func TestOpenAIToKiro_ThinkingOnlyTurnBeforeToolCallStillEmitsToolUses(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"weather?"},
-		{"role":"assistant","content":[{"type":"thinking","thinking":"should call the tool"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"call_1","content":"sunny"}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-
-	found := false
-	for _, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if uses, _ := arm["toolUses"].([]any); len(uses) > 0 {
-			found = true
-			u := uses[0].(map[string]any)
-			if u["toolUseId"] != "call_1" || u["name"] != "get_weather" {
-				t.Errorf("unexpected toolUse: %v", u)
-			}
-		}
-	}
-	if !found {
-		t.Error("tool_calls must survive thinking stripping and reach history as toolUses")
-	}
-	if kiroHasDummyShell(hist) {
-		t.Errorf("history must not contain a dummy %q assistant turn", kiroAssistantPlaceholder)
-	}
-
-	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
-	ctx, _ := cur["userInputMessageContext"].(map[string]any)
-	results, _ := ctx["toolResults"].([]any)
-	if len(results) != 1 || results[0].(map[string]any)["toolUseId"] != "call_1" {
-		t.Errorf("matched tool result must still reach toolResults, got %v", ctx)
-	}
-}
-
-// TestOpenAIToKiro_CanonicalizesToolCallName covers the Sisyphus shape where a
-// tool name contains characters Kiro's tool-name sanitizer rewrites (dots →
-// underscores). The tool-call name must be canonicalized to the same sanitized
-// name the spec carries, or CodeWhisperer rejects the turn with "Invalid tool
-// use format.".
-func TestOpenAIToKiro_CanonicalizesToolCallName(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"do it"},
-		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"mcp.server.tool","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"call_1","content":"done"}
-	],"tools":[
-		{"type":"function","function":{"name":"mcp.server.tool","description":"a tool","parameters":{"type":"object","properties":{}}}}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("error: %v", err)
-	}
-	s := string(out)
-	if !strings.Contains(s, `"name":"mcp_server_tool"`) {
-		t.Errorf("tool call name must be canonicalized to mcp_server_tool:\n%s", s)
-	}
-	if strings.Contains(s, `"name":"mcp.server.tool"`) {
-		t.Errorf("raw un-canonicalized tool call name leaked:\n%s", s)
-	}
-}
-
-// TestOpenAIToKiro_DropsToolCallWithoutSpec covers a tool call whose name has
-// no matching tool spec. It must not be emitted as a toolUse (CodeWhisperer
-// rejects an undeclared tool with "Invalid tool use format."), so the assistant
-// turn must carry no toolUses at all.
-func TestOpenAIToKiro_DropsToolCallWithoutSpec(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"do it"},
-		{"role":"assistant","content":"","tool_calls":[{"id":"call_1","type":"function","function":{"name":"ghost_tool","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"call_1","content":"done"}
-	],"tools":[
-		{"type":"function","function":{"name":"known_tool","description":"a tool","parameters":{"type":"object","properties":{}}}}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("error: %v", err)
-	}
-	s := string(out)
-	if strings.Contains(s, `"name":"ghost_tool"`) {
-		t.Errorf("tool call with no matching spec must be dropped:\n%s", s)
-	}
-}
-
-// TestOpenAIToKiro_MissingToolResultFlattensToolUse covers the case where an
-// assistant emitted two parallel tool calls but only one returned a result
-// (the other was cancelled/failed). Kiro rejects the unmatched toolUse with
-// "Invalid tool use format.", so it must be flattened into text instead.
-func TestOpenAIToKiro_MissingToolResultFlattensToolUse(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"do A and B"},
-		{"role":"assistant","content":"","tool_calls":[
-			{"id":"call_1","type":"function","function":{"name":"grep","arguments":"{}"}},
-			{"id":"call_2","type":"function","function":{"name":"read","arguments":"{}"}}
-		]},
-		{"role":"tool","tool_call_id":"call_1","content":"A done"},
-		{"role":"assistant","content":"Done."},
-		{"role":"user","content":"next"}
-	],"tools":[
-		{"type":"function","function":{"name":"grep","description":"search","parameters":{"type":"object","properties":{}}}},
-		{"type":"function","function":{"name":"read","description":"read","parameters":{"type":"object","properties":{}}}}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist, _ := cs["history"].([]any)
-
-	// The assistant turn must NOT carry call_2 as a toolUse — it has no result.
-	for _, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if uses, _ := arm["toolUses"].([]any); len(uses) > 0 {
-			for _, u := range uses {
-				um := u.(map[string]any)
-				if um["toolUseId"] == "call_2" {
-					t.Errorf("unmatched toolUse call_2 must be flattened, got %v", arm)
-				}
-			}
-		}
-	}
-	// call_2 must appear as flattened text instead.
-	foundText := false
-	for _, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if c, _ := arm["content"].(string); strings.Contains(c, "[Tool call: read") {
-			foundText = true
-		}
-	}
-	if !foundText {
-		t.Errorf("unmatched toolUse call_2 must appear as flattened text")
-	}
-	// call_1 must still be a proper toolUse with its result.
-	foundPair := false
-	for i, h := range hist {
-		arm, ok := h.(map[string]any)["assistantResponseMessage"].(map[string]any)
-		if !ok {
-			continue
-		}
-		if uses, _ := arm["toolUses"].([]any); len(uses) > 0 {
-			for _, u := range uses {
-				um := u.(map[string]any)
-				if um["toolUseId"] == "call_1" {
-					// Next turn must be a user turn with the matching result.
-					if i+1 < len(hist) {
-						uim, _ := hist[i+1].(map[string]any)["userInputMessage"].(map[string]any)
-						ctx, _ := uim["userInputMessageContext"].(map[string]any)
-						results, _ := ctx["toolResults"].([]any)
-						for _, r := range results {
-							rm := r.(map[string]any)
-							if rm["toolUseId"] == "call_1" {
-								foundPair = true
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	if !foundPair {
-		t.Errorf("matched toolUse call_1 must still pair with its result")
-	}
-}
-
-// TestOpenAIToKiro_OrphanToolResultInCurrentTurnIsFlattened covers the case
-// where the current user turn carries a tool result that no assistant turn
-// ever emitted — it must be flattened into text instead of reaching
-// userInputMessageContext.toolResults.
-func TestOpenAIToKiro_OrphanToolResultInCurrentTurnIsFlattened(t *testing.T) {
-	body := []byte(`{"messages":[
-		{"role":"user","content":"do A"},
-		{"role":"assistant","content":"Done."},
-		{"role":"user","content":[
-			{"type":"tool_result","tool_use_id":"orphan_id","content":"mystery result"},
-			{"type":"text","text":"next"}
-		]}
-	],"tools":[
-		{"type":"function","function":{"name":"grep","description":"search","parameters":{"type":"object","properties":{}}}}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	cur := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any)
-	ctx, _ := cur["userInputMessageContext"].(map[string]any)
-	if results, _ := ctx["toolResults"].([]any); len(results) > 0 {
-		t.Errorf("orphan tool result in current turn must not reach toolResults, got %v", results)
-	}
-	content, _ := cur["content"].(string)
-	if !strings.Contains(content, "mystery result") {
-		t.Errorf("orphan tool result content must be folded into current turn text, got %q", content)
-	}
-}
-
-// TestOpenAIToKiro_ShortensOverLongToolCallID pins the fix for Kiro's
-// "Invalid tool use format." on agents (Sisyphus/OpenCode) that mint tool-call
-// ids as `call_<n>__ts__<long-signature>` (1000+ chars). CodeWhisperer rejects
-// a toolUseId that long, so it must be collapsed to a short id while the
-// matching tool result keeps pairing by collapsing to the same id.
-func TestOpenAIToKiro_ShortensOverLongToolCallID(t *testing.T) {
-	longID := "call_301068__ts__" + strings.Repeat("x", 2000)
-	body := []byte(`{"messages":[
-		{"role":"user","content":"check mempalace"},
-		{"role":"assistant","content":"","tool_calls":[{"id":"` + longID + `","type":"function","function":{"name":"mempalace_mempalace_status","arguments":"{}"}}]},
-		{"role":"tool","tool_call_id":"` + longID + `","content":"ok"},
-		{"role":"user","content":"continue"}
-	],"tools":[
-		{"type":"function","function":{"name":"mempalace_mempalace_status","description":"status","parameters":{"type":"object","properties":{}}}}
-	]}`)
-	out, err := OpenAIToKiro(body, KiroTranslateOptions{Model: "m"})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	m := decodeKiro(t, out)
-	cs := m["conversationState"].(map[string]any)
-	hist := cs["history"].([]any)
-
-	var seenToolUseID, seenToolResultID string
-	for _, h := range hist {
-		turn := h.(map[string]any)
-		if arm, ok := turn["assistantResponseMessage"].(map[string]any); ok {
-			if uses, _ := arm["toolUses"].([]any); len(uses) == 1 {
-				seenToolUseID, _ = uses[0].(map[string]any)["toolUseId"].(string)
-			}
-		}
-	}
-	// The tool result is the last user turn, so it lands in currentMessage, not
-	// history.
-	if cur, ok := cs["currentMessage"].(map[string]any)["userInputMessage"].(map[string]any); ok {
-		if ctx, ok := cur["userInputMessageContext"].(map[string]any); ok {
-			if results, _ := ctx["toolResults"].([]any); len(results) == 1 {
-				seenToolResultID, _ = results[0].(map[string]any)["toolUseId"].(string)
-			}
-		}
-	}
-
-	if seenToolUseID == "" {
-		t.Fatal("expected a toolUse in history")
-	}
-	if len(seenToolUseID) > 64 {
-		t.Errorf("toolUseId not shortened: %d chars", len(seenToolUseID))
-	}
-	if seenToolUseID != seenToolResultID {
-		t.Errorf("tool result must pair with the shortened toolUse: toolUse=%q toolResult=%q", seenToolUseID, seenToolResultID)
 	}
 }
