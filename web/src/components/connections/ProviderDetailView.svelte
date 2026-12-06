@@ -858,8 +858,18 @@
 
   // Selection state
   let selectedConnIds = $state<string[]>([])
+  // The header checkbox acts on the rows the current tab shows, not on every
+  // connection: ticking "Select All" under Banned must not reach into Active.
+  // Selections outside the tab are preserved, so a mixed selection can be
+  // cleared from the tab that holds it without losing the rest.
+  let tabSelectedCount = $derived(
+    tabConnections.filter((c) => selectedConnIds.includes(c.id)).length
+  )
   let isAllSelected = $derived(
-    providerConnections.length > 0 && selectedConnIds.length === providerConnections.length
+    tabConnections.length > 0 && tabSelectedCount === tabConnections.length
+  )
+  let isTabSelectionMixed = $derived(
+    tabSelectedCount > 0 && tabSelectedCount < tabConnections.length
   )
 
   // One-by-One Health Check state
@@ -1708,11 +1718,14 @@
   }
 
   // Selection handlers
+  // Scoped to the visible tab: ticking adds every row the tab shows, unticking
+  // removes only those rows. Ids selected in another tab stay selected.
   function toggleSelectAll() {
+    const tabIds = tabConnections.map((c) => c.id)
     if (isAllSelected) {
-      selectedConnIds = []
+      selectedConnIds = selectedConnIds.filter((id) => !tabIds.includes(id))
     } else {
-      selectedConnIds = providerConnections.map((c) => c.id)
+      selectedConnIds = [...new Set([...selectedConnIds, ...tabIds])]
     }
   }
 
@@ -4475,10 +4488,15 @@
           <input
             type="checkbox"
             checked={isAllSelected}
+            indeterminate={isTabSelectionMixed}
             onchange={toggleSelectAll}
+            aria-label="Select all connections in this tab"
             class="h-3.5 w-3.5 rounded border-gray-300 text-primary focus:ring-primary cursor-pointer"
           />
           Select All
+          {#if tabConnections.length > 0}
+            <span class="text-text-muted/70">({tabSelectedCount}/{tabConnections.length})</span>
+          {/if}
         </label>
 
         <!-- Sensor Email Toggle Button -->
