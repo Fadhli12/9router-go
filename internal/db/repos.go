@@ -72,6 +72,13 @@ type Repo struct {
 	extraBody      atomic.Pointer[extraBodySnapshot]
 	extraBodyGen   atomic.Uint64
 	extraBodyBuild sync.Mutex
+	// modelsCatalogGen retires the /v1/models catalog memo in the chat handler.
+	// The catalog is derived from this database (connections, combos, disabled
+	// models, custom models, aliases), so the counter lives here rather than on
+	// one handler: every ChatHandler sharing the Repo sees the same generation,
+	// and a write made by another handler (or the model-health loop) retires
+	// their memos too.
+	modelsCatalogGen atomic.Uint64
 	// keyUsage accumulates per-key request counts in memory and flushes them
 	// to apiKeys as one delta at most once per flush interval, instead of one
 	// UPDATE per request on the auth hot path. usedCount/lastUsedAt are

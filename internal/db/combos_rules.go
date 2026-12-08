@@ -96,6 +96,7 @@ func (r *Repo) SetComboRules(ctx context.Context, id, raw string) error {
 	if _, err := r.db.ExecContext(ctx, `UPDATE combos SET `+rulesColumn+` = ? WHERE id = ?`, raw, id); err != nil {
 		return fmt.Errorf("set combo rules %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -169,5 +170,6 @@ func (r *Repo) ReconcileCombo(
 	if err := tx.Commit(); err != nil {
 		return false, fmt.Errorf("reconcile combo %s: commit: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return true, nil
 }

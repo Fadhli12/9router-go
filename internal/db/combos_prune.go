@@ -36,6 +36,9 @@ func (r *Repo) PruneComboModels(ctx context.Context, shouldDrop func(entry strin
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("prune combo models: commit: %w", err)
 	}
+	if updated > 0 {
+		r.InvalidateModelsCatalog()
+	}
 	return updated, nil
 }
 
@@ -205,5 +208,6 @@ func (r *Repo) DeleteProviderConnectionWithCount(ctx context.Context, id string)
 	if err := tx.Commit(); err != nil {
 		return "", 0, fmt.Errorf("delete connection: commit: %w", err)
 	}
+	r.InvalidateModelsCatalog()
 	return strings.TrimSpace(prov.String), remaining, nil
 }

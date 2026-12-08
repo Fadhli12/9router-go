@@ -24,6 +24,7 @@ func (r *Repo) UpdateProviderConnection(id string, name string, priority *int, i
 	if err != nil {
 		return fmt.Errorf("update provider connection %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -47,6 +48,7 @@ func (r *Repo) UpdateConnectionData(ctx context.Context, id string, data string)
 	); err != nil {
 		return fmt.Errorf("update connection data %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -56,6 +58,7 @@ func (r *Repo) DeleteProviderConnection(id string) error {
 	if err != nil {
 		return fmt.Errorf("delete provider connection %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -69,6 +72,7 @@ func (r *Repo) SetConnectionStatus(id string, isActive bool) error {
 	if err != nil {
 		return fmt.Errorf("set connection status %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -82,6 +86,7 @@ func (r *Repo) SetConnectionPriority(id string, priority int) error {
 	if err != nil {
 		return fmt.Errorf("set connection priority %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -150,6 +155,7 @@ func (r *Repo) ReorderProviderConnections(provider, id string, direction int) er
 	if err = tx.Commit(); err != nil {
 		return fmt.Errorf("reorder %s/%s: commit: %w", provider, id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -171,6 +177,7 @@ func (r *Repo) CreateCombo(id, name, kind, modelsJSON, strategy, customPrompt st
 		// Update strategy if column exists in the schema
 		_, _ = r.db.Exec(`UPDATE combos SET strategy = ? WHERE id = ?`, strategy, id)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -192,6 +199,7 @@ func (r *Repo) UpdateCombo(id, name, kind, modelsJSON, strategy, customPrompt st
 		// Update strategy if column exists in the schema
 		_, _ = r.db.Exec(`UPDATE combos SET strategy = ? WHERE id = ?`, strategy, id)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -201,5 +209,6 @@ func (r *Repo) DeleteCombo(id string) error {
 	if err != nil {
 		return fmt.Errorf("delete combo %s: %w", id, err)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }

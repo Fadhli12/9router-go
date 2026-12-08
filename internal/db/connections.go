@@ -64,6 +64,9 @@ func (r *Repo) CreateProviderConnection(ctx context.Context, id, provider, authT
 	); err != nil {
 		return fmt.Errorf("create provider connection: %w", err)
 	}
+	// The row exists from here on, so the derived catalog is stale even if the
+	// seal below fails and this returns an error.
+	r.InvalidateModelsCatalog()
 	// Seal after the insert: the sealed columns are written with one UPDATE per
 	// slot, which needs the row to exist.
 	sealed, err := r.sealOnWrite(ctx, id, string(data))
@@ -101,6 +104,9 @@ func (r *Repo) CreateProviderConnectionFull(ctx context.Context, id, provider, a
 	if err != nil {
 		return fmt.Errorf("create provider connection: %w", err)
 	}
+	// Same rule as CreateProviderConnection: the row is published as soon as
+	// the insert lands, so retire the catalog before the seal can fail.
+	r.InvalidateModelsCatalog()
 	// Seal after the insert so the credentials land in their own columns and
 	// the stored payload keeps only what the model resolver must read.
 	sealed, err := r.sealOnWrite(ctx, id, dataJSON)
@@ -246,6 +252,7 @@ func (r *Repo) ReplaceProviderConnectionPayload(ctx context.Context, id, name, d
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("replace provider connection %s: no such connection", id)
 	}
+	r.InvalidateModelsCatalog()
 	return nil
 }
 
@@ -363,6 +370,9 @@ func (r *Repo) DeactivateProviderConnections(provider string) (int64, error) {
 	if err != nil {
 		return 0, nil
 	}
+	if affected > 0 {
+		r.InvalidateModelsCatalog()
+	}
 	return affected, nil
 }
 
@@ -392,8 +402,11 @@ func (r *Repo) SetConnectionMediaEnabled(id string, mediaEnabled bool) error {
 		return fmt.Errorf("marshal connection data: %w", err)
 	}
 	now := nowUTC()
-	_, err = r.db.ExecContext(context.Background(), `UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`, string(encoded), now, id)
-	return err
+	if _, err = r.db.ExecContext(context.Background(), `UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`, string(encoded), now, id); err != nil {
+		return err
+	}
+	r.InvalidateModelsCatalog()
+	return nil
 }
 
 // SetConnectionDisabledKinds updates providerSpecificData.disabledKinds in the connection's data JSON blob.
@@ -420,8 +433,11 @@ func (r *Repo) SetConnectionDisabledKinds(id string, disabledKinds []string) err
 		return fmt.Errorf("marshal connection data: %w", err)
 	}
 	now := nowUTC()
-	_, err = r.db.ExecContext(context.Background(), `UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`, string(encoded), now, id)
-	return err
+	if _, err = r.db.ExecContext(context.Background(), `UPDATE providerConnections SET data = ?, updatedAt = ? WHERE id = ?`, string(encoded), now, id); err != nil {
+		return err
+	}
+	r.InvalidateModelsCatalog()
+	return nil
 }
 
 // GetMediaConnections retrieves provider connections eligible for media requests.

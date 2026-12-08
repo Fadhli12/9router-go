@@ -2,6 +2,7 @@ package chat
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -68,7 +69,7 @@ func TestModelsCacheLoad(t *testing.T) {
 			var c modelsCache
 			c.entries = tt.stored
 
-			got, hit := c.load(tt.mode)
+			got, hit := c.load(tt.mode, 0)
 			if hit != tt.wantHit {
 				t.Fatalf("load() hit = %v, want %v", hit, tt.wantHit)
 			}
@@ -88,13 +89,13 @@ func TestModelsCacheLoad(t *testing.T) {
 func TestModelsCacheStoreOnZeroValue(t *testing.T) {
 	var c modelsCache
 
-	if _, hit := c.load(modeListAll); hit {
+	if _, hit := c.load(modeListAll, 0); hit {
 		t.Fatal("zero-value cache must miss")
 	}
 
-	c.store(modeListAll, ModelsListResult{Models: []ModelInfoObject{{ID: "ds/deepseek-chat"}}, Connections: 1})
+	c.store(modeListAll, ModelsListResult{Models: []ModelInfoObject{{ID: "ds/deepseek-chat"}}, Connections: 1}, 0)
 
-	got, hit := c.load(modeListAll)
+	got, hit := c.load(modeListAll, 0)
 	if !hit {
 		t.Fatal("store on zero value must make the entry readable")
 	}
@@ -111,13 +112,20 @@ func TestModelsCacheInvalidate(t *testing.T) {
 		absent bool
 	}{
 		{
-			name:  "clears every mode",
-			prime: func(c *modelsCache) { c.store(modeListAll, ModelsListResult{}); c.store(modeListConnected, ModelsListResult{}); c.store(modeListCatalog, ModelsListResult{}) },
+			name: "clears every mode",
+			prime: func(c *modelsCache) {
+				c.store(modeListAll, ModelsListResult{}, 0)
+				c.store(modeListConnected, ModelsListResult{}, 0)
+				c.store(modeListCatalog, ModelsListResult{}, 0)
+			},
 			after: []ModelsListMode{modeListAll, modeListConnected, modeListCatalog},
 		},
 		{
-			name:  "clears a single mode",
-			prime: func(c *modelsCache) { c.store(modeListAll, ModelsListResult{}); c.store(modeListConnected, ModelsListResult{}) },
+			name: "clears a single mode",
+			prime: func(c *modelsCache) {
+				c.store(modeListAll, ModelsListResult{}, 0)
+				c.store(modeListConnected, ModelsListResult{}, 0)
+			},
 			after: []ModelsListMode{modeListAll},
 		},
 		{
@@ -135,7 +143,7 @@ func TestModelsCacheInvalidate(t *testing.T) {
 			c.invalidate()
 
 			for _, mode := range tt.after {
-				if _, hit := c.load(mode); hit {
+				if _, hit := c.load(mode, 0); hit {
 					t.Errorf("mode %v still cached after invalidate", mode)
 				}
 			}
@@ -145,11 +153,11 @@ func TestModelsCacheInvalidate(t *testing.T) {
 
 func TestModelsCacheModesDoNotAlias(t *testing.T) {
 	var c modelsCache
-	c.store(modeListAll, ModelsListResult{Models: []ModelInfoObject{{ID: "all/model"}}, Mode: "all"})
-	c.store(modeListConnected, ModelsListResult{Models: []ModelInfoObject{{ID: "connected/model"}}, Mode: "connected"})
+	c.store(modeListAll, ModelsListResult{Models: []ModelInfoObject{{ID: "all/model"}}, Mode: "all"}, 0)
+	c.store(modeListConnected, ModelsListResult{Models: []ModelInfoObject{{ID: "connected/model"}}, Mode: "connected"}, 0)
 
-	all, _ := c.load(modeListAll)
-	connected, _ := c.load(modeListConnected)
+	all, _ := c.load(modeListAll, 0)
+	connected, _ := c.load(modeListConnected, 0)
 	if all.Models[0].ID != "all/model" {
 		t.Errorf("modeListAll returned %q, want all/model", all.Models[0].ID)
 	}
@@ -189,6 +197,69 @@ func TestHandleModelsServesCachedCatalog(t *testing.T) {
 	}
 }
 
+// TestModelsCacheRetiresOnGenerationBump pins the generation check: an
+// unexpired entry derived under an older generation must not be served.
+func TestModelsCacheRetiresOnGenerationBump(t *testing.T) {
+	var c modelsCache
+	c.store(modeListAll, ModelsListResult{Connections: 7}, 5)
+
+	if got, hit := c.load(modeListAll, 5); !hit || got.Connections != 7 {
+		t.Fatalf("same generation must hit: hit=%v got=%+v", hit, got)
+	}
+	if _, hit := c.load(modeListAll, 6); hit {
+		t.Fatal("a newer generation must retire the entry")
+	}
+}
+
+// TestHandleModelsSeesDisabledModelWrittenThroughRepo is the modelsVisibility
+// regression: the dashboard saves a disabledModels row through the shared Repo
+// on a different handler instance, and /v1/models must stop publishing the
+// model on the very next request instead of after modelsCacheTTL.
+func TestHandleModelsSeesDisabledModelWrittenThroughRepo(t *testing.T) {
+	database, cleanup := setupChatTestDB(t)
+	defer cleanup()
+	repo := db.NewRepo(database)
+
+	if _, err := database.Exec(`INSERT INTO providerConnections (id, provider, authType, name, priority, isActive, data, createdAt, updatedAt) VALUES
+		('conn-ds', 'deepseek', 'apikey', 'DS', 1, 1, '{"apiKey":"tok"}', '2026-07-18T00:00:00Z', '2026-07-18T00:00:00Z')`); err != nil {
+		t.Fatalf("seed connection: %v", err)
+	}
+
+	h := NewChatHandler(repo)
+	// First listing primes the memo.
+	if !slices.Contains(modelsIDs(t, h), "ds/deepseek-chat") {
+		t.Fatal("the seeded connection must publish ds/deepseek-chat before the write")
+	}
+
+	if err := repo.SetKV("disabledModels", "deepseek", `["deepseek-chat"]`); err != nil {
+		t.Fatalf("disable model: %v", err)
+	}
+
+	if slices.Contains(modelsIDs(t, h), "ds/deepseek-chat") {
+		t.Error("a disabled-model write through the Repo must be visible on the next /v1/models")
+	}
+}
+
+// TestHandleModelsSeesConnectionWrittenThroughRepo pins the same generation
+// contract for the connection table: a provider added through the Repo
+// publishes on the next listing, without the handler being told.
+func TestHandleModelsSeesConnectionWrittenThroughRepo(t *testing.T) {
+	database, cleanup := setupChatTestDB(t)
+	defer cleanup()
+	repo := db.NewRepo(database)
+
+	h := NewChatHandler(repo)
+	before := strings.Join(modelsIDs(t, h), "\n")
+
+	if err := repo.CreateProviderConnectionFull(context.Background(), "conn-late", "qoder", "apikey", "Late", nil, `{"apiKey":"tok-late"}`); err != nil {
+		t.Fatalf("create connection: %v", err)
+	}
+
+	if after := strings.Join(modelsIDs(t, h), "\n"); after == before {
+		t.Error("a connection write through the Repo must be visible on the next /v1/models")
+	}
+}
+
 func TestHandleModelsRederivesAfterExpiry(t *testing.T) {
 	database, cleanup := setupChatTestDB(t)
 	defer cleanup()
@@ -210,7 +281,7 @@ func TestHandleModelsRederivesAfterExpiry(t *testing.T) {
 	if got := strings.Join(modelsIDs(t, h), "\n"); got != expected {
 		t.Error("an expired entry must be re-derived, not served")
 	}
-	if _, hit := h.modelsCache.load(modeListAll); !hit {
+	if _, hit := h.modelsCache.load(modeListAll, h.modelsCatalogGeneration()); !hit {
 		t.Error("the re-derived catalog must be re-cached")
 	}
 }
@@ -230,7 +301,7 @@ func TestModelsCacheConcurrentAccess(t *testing.T) {
 			for n := 0; n < 50; n++ {
 				mode := modes[(worker+n)%len(modes)]
 				h.modelsListResultCached(context.Background(), mode)
-				h.modelsCache.load(mode)
+				h.modelsCache.load(mode, h.modelsCatalogGeneration())
 				if n%7 == 0 {
 					h.InvalidateModelsCache()
 				}

@@ -127,8 +127,12 @@ func (r *Repo) DeleteKV(scope, key string) error {
 
 // invalidateKVScope drops any snapshot built from scope.
 func (r *Repo) invalidateKVScope(scope string) {
-	if scope == customModelsScope {
+	switch scope {
+	case customModelsScope:
 		r.InvalidateCustomModelExtraBody()
+		r.InvalidateModelsCatalog()
+	case disabledModelsScope, modelAliasesScope:
+		r.InvalidateModelsCatalog()
 	}
 }
 
