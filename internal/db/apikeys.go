@@ -395,6 +395,7 @@ func (r *Repo) RotateApiKeySecret(id, plaintext, keyDisplay string) error {
 	if n, err := res.RowsAffected(); err == nil && n == 0 {
 		return fmt.Errorf("rotate api key secret %s: %w", id, errNoSuchApiKey)
 	}
+	apikeycache.Invalidate()
 	return nil
 }
 

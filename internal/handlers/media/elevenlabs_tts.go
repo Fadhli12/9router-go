@@ -225,18 +225,16 @@ func (h *MediaHandler) tryElevenLabsTTSConn(
 		}
 		snippet := strings.TrimSpace(string(respBody[:min(300, len(respBody))]))
 		log.Warn("media", "elevenlabs tts upstream error", "status", resp.StatusCode, "body", snippet)
-		retryable := false
+		backoff := 0
 		if h.Repo != nil {
-			backoff := h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
-			if classification := providers.ClassifyError(resp.StatusCode, snippet, backoff, respBody); classification.ShouldFallback {
-				cooldownSec := max(classification.CooldownMs/1000, 1)
-				if !handlerutil.IsProbeContext(r.Context()) {
-					_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, modelInfo.Model, cooldownSec, classification.NewBackoffLevel)
-				}
-				retryable = true
-			}
+			backoff = h.Repo.GetConnectionBackoffLevel(r.Context(), conn.ID)
 		}
-		return &mediaForwardAttemptErr{status: resp.StatusCode, jsonMsg: fmt.Sprintf("elevenlabs tts failed with status %d: %s", resp.StatusCode, msg), retryable: retryable}
+		classification := providers.ClassifyError(resp.StatusCode, snippet, backoff, respBody)
+		if classification.ShouldFallback && h.Repo != nil && !handlerutil.IsProbeContext(r.Context()) {
+			cooldownSec := max(classification.CooldownMs/1000, 1)
+			_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, modelInfo.Model, cooldownSec, classification.NewBackoffLevel)
+		}
+		return &mediaForwardAttemptErr{status: resp.StatusCode, jsonMsg: fmt.Sprintf("elevenlabs tts failed with status %d: %s", resp.StatusCode, msg), retryable: classification.ShouldFallback}
 	}
 	if len(respBody) < 1024 {
 		return &mediaForwardAttemptErr{status: http.StatusBadGateway, jsonMsg: "ElevenLabs TTS returned empty audio", retryable: true}

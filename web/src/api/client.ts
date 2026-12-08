@@ -29,6 +29,8 @@ export type {
   SmartRulePreview,
   ComboRulesPreview,
   ModelCaps,
+  ModelInventoryEntry,
+  ModelInventoryProvider,
   ModelDeprecation,
   ModelDeprecationMap,
   APIKeyPolicy,

@@ -265,8 +265,14 @@ func TestIssueSession_RespectsConfiguredSessionTTL(t *testing.T) {
 	if sessionCookie == nil {
 		t.Fatalf("expected session cookie")
 	}
-	if sessionCookie.MaxAge != auth.NeverCookieMaxAge {
-		t.Errorf("cookie MaxAge = %d, want %d", sessionCookie.MaxAge, auth.NeverCookieMaxAge)
+	// Upstream #1961 caps the cookie at 400 days and omits token expiry.
+	if want := int((400 * 24 * time.Hour).Seconds()); sessionCookie.MaxAge != want {
+		t.Errorf("cookie MaxAge = %d, want %d", sessionCookie.MaxAge, want)
+	}
+	verifyReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	verifyReq.AddCookie(sessionCookie)
+	if issued := auth.SessionClaimSet(verifyReq); issued == nil || issued.Exp != 0 {
+		t.Errorf("expected a session token without expiry, got %+v", issued)
 	}
 }
 

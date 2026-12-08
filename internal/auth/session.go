@@ -29,12 +29,19 @@ import (
 const (
 	// CookieName is the dashboard session cookie name (upstream parity).
 	CookieName = "auth_token"
-	// TokenTTL is the session lifetime (upstream SESSION_MAX_AGE_SEC = 24h).
+	// TokenTTL is the default session lifetime, used when sessionTimeout is
+	// unset or unrecognized (upstream SESSION_MAX_AGE_SEC = 24h).
 	TokenTTL = 24 * time.Hour
 	// NeverTTL represents effectively non-expiring sessions (~100 years).
 	NeverTTL = 100 * 365 * 24 * time.Hour
 	// NeverCookieMaxAge is the cookie MaxAge for 'never' expiry (10 years in seconds).
 	NeverCookieMaxAge = 10 * 365 * 24 * 3600 // 315360000
+	// NeverSessionMaxAge is the cookie lifetime for "never": a token without an
+	// exp cannot be expressed to the browser, and browsers cap persisted cookies
+	// at 400 days, so this is the longest stay-signed-in a cookie can deliver.
+	// The token itself carries no expiry and stays valid until the secret,
+	// password, or revocation epoch changes.
+	NeverSessionMaxAge = 400 * 24 * time.Hour
 	// CLITokenHeader lets local CLI clients bypass the login gate, mirroring
 	// upstream's x-9r-cli-token bypass in dashboardGuard.
 	CLITokenHeader = "x-9r-cli-token"
@@ -82,11 +89,6 @@ func TokenTTLFromSettings(repo *db.Repo) time.Duration {
 	return TokenTTLFromRaw(raw)
 }
 
-// SessionTTL is an alias for TokenTTLFromSettings.
-func SessionTTL(repo *db.Repo) time.Duration {
-	return TokenTTLFromSettings(repo)
-}
-
 // CookieMaxAge calculates the cookie Max-Age in seconds for the given duration.
 // For 'never' (or any duration >= 10 years), it returns NeverCookieMaxAge (10 years / 315360000s).
 func CookieMaxAge(ttl time.Duration) int {
@@ -124,9 +126,53 @@ func RequireLogin(repo *db.Repo) bool {
 	return b
 }
 
+// SessionTTL maps the stored sessionTimeout setting to a token lifetime. A zero
+// duration means "never": the token carries no exp claim. An unset, unreadable,
+// or unrecognized value falls back to TokenTTL, matching the dropdown's 24h
+// default.
+func SessionTTL(repo *db.Repo) time.Duration {
+	if repo == nil {
+		return TokenTTL
+	}
+	raw, err := repo.GetSettingsRaw()
+	if err != nil || raw == nil {
+		return TokenTTL
+	}
+	return SessionTTLFromSettings(raw)
+}
+
+// SessionTTLFromSettings is SessionTTL for an already-loaded settings map.
+func SessionTTLFromSettings(raw map[string]any) time.Duration {
+	value, _ := raw["sessionTimeout"].(string)
+	if ttl, ok := SessionTTLValue(value); ok {
+		return ttl
+	}
+	return TokenTTL
+}
+
+// SessionTTLValue parses one stored sessionTimeout value. The second result is
+// false when the value is not one the dashboard offers.
+func SessionTTLValue(value string) (time.Duration, bool) {
+	switch value {
+	case "15m":
+		return 15 * time.Minute, true
+	case "1h":
+		return time.Hour, true
+	case "24h":
+		return 24 * time.Hour, true
+	case "7d":
+		return 7 * 24 * time.Hour, true
+	case "never":
+		return 0, true
+	default:
+		return 0, false
+	}
+}
+
 // SessionClaims is the JWT payload. Upstream issues {authenticated:true} with a
-// 24h expiry (plus oidc/saml identity claims on SSO logins); iat/exp are added
-// here so a token can be validated statelessly.
+// 24h expiry by default (plus oidc/saml identity claims on SSO logins); the
+// configured sessionTimeout may shorten it, and "never" leaves exp at zero.
+// iat/exp are added here so a token can be validated statelessly.
 type SessionClaims struct {
 	Authenticated bool   `json:"authenticated"`
 	Oidc          bool   `json:"oidc,omitempty"`
@@ -218,8 +264,17 @@ func claimsCurrent(c *SessionClaims) bool {
 
 func b64(b []byte) string { return base64.RawURLEncoding.EncodeToString(b) }
 
+// expiryUnix is 0 for a never-expiring token, which Verify reads as "no exp".
+func expiryUnix(now time.Time, ttl time.Duration) int64 {
+	if ttl <= 0 {
+		return 0
+	}
+	return now.Add(ttl).Unix()
+}
+
 // Sign creates a signed HS256 JWT carrying the `authenticated` claim.
-// An optional TTL may be provided; defaults to TokenTTL (24h).
+// An optional TTL may be provided; defaults to TokenTTL (24h). A zero ttl
+// means the token never expires.
 func Sign(secret string, now time.Time, ttl ...time.Duration) (string, error) {
 	return SignWith(secret, now, SessionClaims{Authenticated: true}, ttl...)
 }
@@ -230,18 +285,23 @@ func SignWithTTL(secret string, now time.Time, extra SessionClaims, ttl time.Dur
 }
 
 // SignWith creates a signed HS256 JWT with extra claims (SSO login flows).
-// An optional TTL may be provided; defaults to TokenTTL (24h).
+// An optional TTL may be provided; defaults to TokenTTL (24h). A zero ttl
+// means the token never expires.
 func SignWith(secret string, now time.Time, extra SessionClaims, ttl ...time.Duration) (string, error) {
 	if secret == "" {
 		return "", errors.New("no jwt secret available")
 	}
 	sessionTTL := TokenTTL
-	if len(ttl) > 0 && ttl[0] > 0 {
+	explicitTTL := len(ttl) > 0
+	if explicitTTL {
 		sessionTTL = ttl[0]
 	}
 	exp := extra.Exp
-	if exp == 0 {
-		exp = now.Add(sessionTTL).Unix()
+	// An explicitly supplied ttl wins over a carried-over exp: re-issuing a
+	// session after a settings change must stamp the new lifetime, not keep
+	// the old token's expiry. Without a ttl the extra claims' exp is kept.
+	if explicitTTL || exp == 0 {
+		exp = expiryUnix(now, sessionTTL)
 	}
 	epoch := sessionEpochNow()
 	payload, err := json.Marshal(SessionClaims{
@@ -392,11 +452,17 @@ func secureCookie(r *http.Request) bool {
 }
 
 // SetCookie writes the session cookie (httpOnly, SameSite=Lax).
-// An optional TTL may be provided; defaults to TokenTTL (24h).
+// An optional TTL may be provided; defaults to TokenTTL (24h). A zero or
+// negative ttl is "never": the cookie persists for NeverSessionMaxAge, the
+// longest lifetime browsers honor.
 func SetCookie(w http.ResponseWriter, r *http.Request, token string, ttl ...time.Duration) {
 	duration := TokenTTL
-	if len(ttl) > 0 && ttl[0] > 0 {
+	if len(ttl) > 0 {
 		duration = ttl[0]
+	}
+	effective := duration
+	if effective <= 0 {
+		effective = NeverSessionMaxAge
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     CookieName,
@@ -405,8 +471,8 @@ func SetCookie(w http.ResponseWriter, r *http.Request, token string, ttl ...time
 		HttpOnly: true,
 		Secure:   secureCookie(r),
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   CookieMaxAge(duration),
-		Expires:  time.Now().Add(duration),
+		MaxAge:   CookieMaxAge(effective),
+		Expires:  time.Now().Add(effective),
 	})
 }
 

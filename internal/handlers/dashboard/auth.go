@@ -80,12 +80,12 @@ func (h *DashboardHandler) HandleAuthLogin(w http.ResponseWriter, r *http.Reques
 			return
 		}
 		ttl := auth.SessionTTL(h.Repo)
-		token, err := auth.SignWithTTL(auth.Secret(), time.Now(), auth.SessionClaims{Authenticated: true}, ttl)
+		token, err := auth.Sign(auth.Secret(), time.Now(), ttl)
 		if err != nil {
 			writePlainError(w, http.StatusInternalServerError, "Failed to create session")
 			return
 		}
-		auth.SetCookieWithTTL(w, r, token, ttl)
+		auth.SetCookie(w, r, token, ttl)
 		// Attribute the success to the session it just created, so an operator's
 		// later actions trace back to this login in the audit log.
 		h.RecordLogin(r, http.StatusOK, token)

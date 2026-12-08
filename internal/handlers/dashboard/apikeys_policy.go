@@ -108,7 +108,7 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		if limit < 0 {
 			limit = 0
 		}
-		if err := h.Repo.UpdateApiKeyMaxConcurrent(id, limit); err != nil {
+		if err := h.Repo.UpdateApiKeyMaxConcurrent(r.Context(), id, limit); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
