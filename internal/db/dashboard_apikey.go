@@ -75,10 +75,10 @@ func (r *Repo) CreateApiKeyWithLimits(ctx context.Context, p CreateApiKeyParams)
 	// The insert names maxConcurrent/allowedProviders, so it degrades for the
 	// same reason the read does: a database restored from before F-1 has
 	// neither column, and naming one there fails the insert outright.
-	query := `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt) VALUES (?, ?, ?, ?, 1, ?)`
-	args := []any{p.ID, p.Key, nameVal, machineVal, now}
+	query := `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt) VALUES (?, ?, ?, ?, ?, ?)`
+	args := []any{p.ID, p.Key, nameVal, machineVal, true, now}
 	if r.apiKeyColumnsFor() != apiKeyColumnsBase {
-		query = `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt, maxConcurrent, allowedProviders) VALUES (?, ?, ?, ?, 1, ?, ?, ?)`
+		query = `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt, maxConcurrent, allowedProviders) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 		args = append(args, p.MaxConcurrent, p.AllowedProviders)
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
@@ -173,11 +173,7 @@ func (r *Repo) SetApiKeyStatus(id string, isActive bool) error {
 	// Land any pending request count before the status flips, so a key the
 	// dashboard disables still reports what it served.
 	r.FlushApiKeyUsage(id)
-	activeInt := 0
-	if isActive {
-		activeInt = 1
-	}
-	_, err := r.db.ExecContext(context.Background(), `UPDATE apiKeys SET isActive = ? WHERE id = ?`, activeInt, id)
+	_, err := r.db.ExecContext(context.Background(), `UPDATE apiKeys SET isActive = ? WHERE id = ?`, isActive, id)
 	if err != nil {
 		return fmt.Errorf("set api key status %s: %w", id, err)
 	}
