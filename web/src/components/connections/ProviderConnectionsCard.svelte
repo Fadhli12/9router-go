@@ -57,6 +57,8 @@
     onCustomHeaders: () => void
     onExportKeys: () => void
     onShare: () => void
+    /** Renew the selected OAuth row in place, through the sign-in flow. */
+    onReconnectOAuth: (conn: ProviderConnection) => void
     onSelectFreebuffAccount: (connId: string) => void
     onStrategiesChange: (strategies: Settings['providerStrategies']) => void
   }
@@ -83,12 +85,20 @@
     onCustomHeaders,
     onExportKeys,
     onShare,
+    onReconnectOAuth,
     onSelectFreebuffAccount,
     onStrategiesChange,
   }: Props = $props()
 
   let isDeepSeekWeb = $derived(providerId === 'deepseek-web')
   let storageAlias = $derived(PROVIDER_ID_TO_ALIAS[providerId] || providerId)
+  // Only the authorization-code sign-in flow can renew a row in place: the
+  // exchange verifies the signed-in account against the stored one and rewrites
+  // the same row. An API-key row, a device-code flow or a manual import has no
+  // account identity to check, so Reconnect stays unavailable there.
+  let supportsReconnect = $derived(
+    (providerId === 'gemini-cli' || providerId === 'iflow') && !isCompatibleNode
+  )
 
   let renewingConnId = $state<string | null>(null)
   let isLeaseConnecting = $state(false)
@@ -1667,6 +1677,13 @@
                           icon="lock_reset"
                           disabled={renewingConnId === conn.id}
                           onSelect={() => renewDeepSeekCredential(conn)}
+                        />
+                      {/if}
+                      {#if supportsReconnect && conn.authType === 'oauth'}
+                        <MenuItem
+                          label="Reconnect"
+                          icon="sync_lock"
+                          onSelect={() => onReconnectOAuth(conn)}
                         />
                       {/if}
                       <MenuItem label="Edit" icon="edit" onSelect={() => openEditConnection(conn)} />
