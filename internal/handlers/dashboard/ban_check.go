@@ -14,6 +14,7 @@ import (
 
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 // Per-account ban check.
@@ -111,6 +112,11 @@ func (h *DashboardHandler) HandleBanCheck(w http.ResponseWriter, r *http.Request
 	// it is asking about — and an account that has already spent its one appeal
 	// cannot survive a second verdict. Refusing is the whole point: a check
 	// that can re-ban the account it clears would be worse than no check.
+	if providers.ResolveAlias(conn.Provider) == "kiro" {
+		if rel, seen := providers.LastKiroRelease(); !seen.IsZero() && rel.Version != "" {
+			kiroidentity.SetActiveIDEVersion(rel.Version)
+		}
+	}
 	if drift := antigravityDriftFor(conn.Provider); drift != nil {
 		handlerutil.WriteJSON(w, http.StatusConflict, BanCheckResponse{
 			State: banCheckStateRefused,

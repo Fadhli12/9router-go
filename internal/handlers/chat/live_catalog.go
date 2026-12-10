@@ -16,6 +16,7 @@ import (
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/kiroidentity"
+	"9router/proxy/internal/resilience"
 )
 
 // Live model discovery for /v1/models, ported from the upstream
@@ -164,6 +165,9 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 	if conn == nil || connData == nil {
 		return nil
 	}
+	if resilience.IsProviderSuspended(providers.ResolveAlias(providerID)) {
+		return nil
+	}
 	if pinnedEnabledModels(connData) {
 		return nil
 	}
@@ -267,7 +271,7 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 		// only bound on the request.
 		flightCtx := context.WithoutCancel(ctx)
 		discovered := fetch(flightCtx, accessToken)
-		if len(discovered) == 0 && liveCatalogRefreshToken(conn) != "" {
+		if len(discovered) == 0 && liveCatalogRefreshToken(conn) != "" && !resilience.IsProviderSuspended(providers.ResolveAlias(providerID)) {
 			// Upstream refreshes the credential on 401/403 and retries once.
 			if refreshed, _, rErr := h.forceRefreshOAuthToken(conn.ID); rErr == nil && refreshed != "" {
 				discovered = fetch(flightCtx, refreshed)

@@ -13,6 +13,7 @@ import (
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/resilience"
 )
 
 // Refresh when expiry is within 30 minutes (upstream BACKGROUND_REFRESH_LEAD_MS parity).
@@ -75,6 +76,9 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 			continue
 		}
 		if strings.TrimSpace(data.RefreshToken) == "" {
+			continue
+		}
+		if resilience.IsProviderSuspended(providers.ResolveAlias(c.Provider)) {
 			continue
 		}
 		// A grant the provider already rejected is not retried on every tick:

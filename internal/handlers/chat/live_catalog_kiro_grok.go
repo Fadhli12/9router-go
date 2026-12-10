@@ -87,6 +87,14 @@ func (h *ChatHandler) fetchKiroLiveCatalog(ctx context.Context, conn *models.Pro
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if providers.LooksLikeAccountSuspension(resp.StatusCode, extractErrorText(errBody)) {
+			h.haltProviderOnSuspension(ctx, "kiro", "ListAvailableModels", conn, &upstreamError{
+				StatusCode: resp.StatusCode,
+				Body:       errBody,
+			})
+			return nil
+		}
 		log.Warn("models", "kiro catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}
