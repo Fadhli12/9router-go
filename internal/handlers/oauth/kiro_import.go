@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/proxy/kiroidentity"
 	"9router/proxy/internal/proxy/oauth"
 )
 
@@ -424,6 +425,9 @@ func validateKiroAPIKey(ctx context.Context, apiKey, region string) error {
 	req.Header.Set("x-amz-target", "AmazonCodeWhispererService.ListAvailableModels")
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Accept", "application/json")
+	ua, amzUA := kiroidentity.Headers(apiKey, "runtime")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("x-amz-user-agent", amzUA)
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {

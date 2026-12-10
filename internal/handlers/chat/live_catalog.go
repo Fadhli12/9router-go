@@ -15,6 +15,7 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 // Live model discovery for /v1/models, ported from the upstream
@@ -30,11 +31,11 @@ const (
 	liveCatalogNegTTL    = 60 * time.Second
 	liveCatalogFastHTTP  = 10 * time.Second
 	kiroCatalogHTTP      = 30 * time.Second
-	kiroRuntimeSDKVer    = "1.0.0"
-	kiroAgentOS          = "windows"
-	kiroAgentOSVersion   = "10.0.26200"
-	kiroNodeVersion      = "22.21.1"
-	kiroIDEVersion       = "0.10.32"
+	kiroRuntimeSDKVer    = kiroidentity.SDKVersion
+	kiroAgentOS          = kiroidentity.AgentOS
+	kiroAgentOSVersion   = kiroidentity.AgentOSVersion
+	kiroNodeVersion      = kiroidentity.NodeVersion
+	kiroIDEVersion       = kiroidentity.IDEVersion
 	kiroDefaultRegion    = "us-east-1"
 	kiroDefaultContext   = 200_000
 	grokCLIBaseURL       = "https://cli-chat-proxy.grok.com/v1"

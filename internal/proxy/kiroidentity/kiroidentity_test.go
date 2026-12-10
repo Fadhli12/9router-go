@@ -81,6 +81,8 @@ func TestSeedPrecedence(t *testing.T) {
 		{name: "accessToken next", refreshToken: "", accessToken: "at", want: "at"},
 		{name: "anonymous", want: "kiro-anonymous"},
 		{name: "empty clientId skipped", psd: map[string]any{"clientId": "  "}, refreshToken: "rt", want: "rt"},
+		{name: "refreshToken in connData wins over shared profileArn", psd: map[string]any{"refreshToken": "conn-rt", "providerSpecificData": map[string]any{"profileArn": "arn"}}, accessToken: "at", want: "conn-rt"},
+		{name: "nested clientId in providerSpecificData wins", psd: map[string]any{"refreshToken": "conn-rt", "providerSpecificData": map[string]any{"clientId": "nested-cid", "profileArn": "arn"}}, accessToken: "at", want: "nested-cid"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

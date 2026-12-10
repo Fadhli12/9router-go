@@ -47,22 +47,44 @@ func MachineID(seed string) string {
 
 // Seed applies upstream's precedence for the stable identity seed:
 // clientId > refreshToken > profileArn > apiKey > accessToken > anonymous.
-// Callers pass the raw values so the choice stays in one place.
+// Callers pass the raw values so the choice stays in one place. When psd is a
+// full connection data map (with top-level refreshToken/apiKey or nested
+// providerSpecificData), Seed also inspects those fields so callers that only
+// pass req.ConnData still resolve the per-account refreshToken instead of
+// falling through to a shared default profileArn or rotating accessToken.
 func Seed(psd map[string]any, refreshToken, accessToken string) string {
-	if v, ok := psd["clientId"].(string); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+	if v := seedField(psd, "clientId"); v != "" {
+		return v
 	}
 	if strings.TrimSpace(refreshToken) != "" {
 		return strings.TrimSpace(refreshToken)
 	}
-	if v, ok := psd["profileArn"].(string); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+	if v := seedField(psd, "refreshToken"); v != "" {
+		return v
 	}
-	if v, ok := psd["apiKey"].(string); ok && strings.TrimSpace(v) != "" {
-		return strings.TrimSpace(v)
+	if v := seedField(psd, "profileArn"); v != "" {
+		return v
+	}
+	if v := seedField(psd, "apiKey"); v != "" {
+		return v
 	}
 	if strings.TrimSpace(accessToken) != "" {
 		return strings.TrimSpace(accessToken)
 	}
 	return "kiro-anonymous"
+}
+
+func seedField(psd map[string]any, key string) string {
+	if psd == nil {
+		return ""
+	}
+	if v, ok := psd[key].(string); ok && strings.TrimSpace(v) != "" {
+		return strings.TrimSpace(v)
+	}
+	if nested, ok := psd["providerSpecificData"].(map[string]any); ok {
+		if v, ok := nested[key].(string); ok && strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }

@@ -4,6 +4,10 @@ import type { ProviderConnection } from '../api/client'
 const DISABLED_PHRASES = [
   'this service has been disabled in this account for violation',
   'this service has been disabled in this account',
+  'temporarily suspended',
+  'temporarily is suspended',
+  'temporarily_suspended',
+  'locked your account as a security precaution',
 ]
 
 /** Hosts allowed as appeal / verification targets. */
