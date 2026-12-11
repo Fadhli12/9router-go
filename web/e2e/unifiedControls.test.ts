@@ -252,7 +252,7 @@ describe('provider connections page', () => {
       page.on('console', onConsole)
 
       await page.getByRole('link', { name: 'Providers' }).click()
-      await page.getByRole('button', { name: 'Add Custom Provider' }).waitFor()
+      await page.getByRole('heading', { name: /Custom Providers/ }).waitFor()
       await page.waitForTimeout(1500)
       page.off('console', onConsole)
 

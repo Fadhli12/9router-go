@@ -63,7 +63,7 @@ describe('custom provider edit dialog (#234)', () => {
 
     // A real stored node, created through the UI, so the case runs against a
     // row the dashboard actually polls back rather than a faked prop.
-    await page.getByRole('button', { name: 'Add Custom Provider' }).click()
+    await page.getByRole('button', { name: 'Add OpenAI Compatible' }).click()
     await page.getByRole('radio', { name: /OpenAI/ }).first().waitFor()
 
     await field(page, 'Name').fill('Poll Survivor')

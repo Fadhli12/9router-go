@@ -17,6 +17,7 @@ import type { Page } from '@playwright/test'
 import { startDashboard, type Dashboard } from './harness'
 
 const PORT = 20485
+const SLOW = 30_000
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..')
 const SHOTS = join(REPO_ROOT, 'docs', 'screenshots')
 const CAPTURE = process.env.CAPTURE_SCREENSHOTS === '1'
@@ -47,7 +48,7 @@ describe('least-busy routing strategy', () => {
     // The label names what the strategy does, not its wire value: an operator
     // choosing between four strategies needs the sentence, not the slug.
     await expect(option.innerText()).resolves.toContain('least-loaded')
-  })
+  }, SLOW)
 
   test('selecting it binds the value the server reads', async () => {
     // Selecting is a real user action on the page, not a rewritten DOM: the
@@ -63,7 +64,7 @@ describe('least-busy routing strategy', () => {
       mkdirSync(SHOTS, { recursive: true })
       await strategyCard(page).screenshot({ path: join(SHOTS, '1454-least-busy-strategy-after.png') })
     }
-  })
+  }, SLOW)
 
   test('the neighbouring strategies are unchanged', async () => {
     // Adding a case must not drop the existing ones: the picker is the only
@@ -71,5 +72,5 @@ describe('least-busy routing strategy', () => {
     for (const value of ['failover', 'round-robin', 'sticky-round-robin']) {
       await expect(page.locator(`#fallback-strat option[value="${value}"]`).count()).resolves.toBe(1)
     }
-  })
+  }, SLOW)
 })

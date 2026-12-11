@@ -19,6 +19,8 @@ import type { Page } from '@playwright/test'
 import { startDashboard, type Dashboard } from './harness'
 
 const PORT = 20492
+/** Browser-driven cases need more than bun's 5s default. */
+const SLOW = 30_000
 const REPO_ROOT = resolve(import.meta.dirname, '..', '..')
 const SHOTS = join(REPO_ROOT, 'docs', 'screenshots')
 const CAPTURE = process.env.CAPTURE_SCREENSHOTS === '1'
@@ -57,7 +59,7 @@ describe('order-only combo strategies', () => {
     for (const value of ['lkgp', 'least-used', 'random', 'strict-random']) {
       await expect(sel.locator(`option[value="${value}"]`).count()).resolves.toBe(1)
     }
-  })
+  }, SLOW)
 
   test('selecting lkgp binds the value', async () => {
     if (BASE) return
@@ -71,7 +73,7 @@ describe('order-only combo strategies', () => {
         path: join(SHOTS, '1627-combo-strategies-after.png'),
       })
     }
-  })
+  }, SLOW)
 
   test('the original strategies are unchanged', async () => {
     const sel = strategySelect(page)
@@ -84,5 +86,5 @@ describe('order-only combo strategies', () => {
         path: join(SHOTS, '1627-combo-strategies-before.png'),
       })
     }
-  })
+  }, SLOW)
 })

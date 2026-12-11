@@ -68,7 +68,7 @@ describe('expiry-first combo strategy', () => {
     await expect(option.count()).resolves.toBe(1)
     // The label names what the strategy does, not its wire value.
     await expect(option.innerText()).resolves.toBe(OPTION_LABEL)
-  })
+  }, SLOW)
 
   test('selecting it saves on the combo and survives a reload', async () => {
     await strategySelect(page).selectOption(OPTION_VALUE)
@@ -84,12 +84,12 @@ describe('expiry-first combo strategy', () => {
       mkdirSync(SHOTS, { recursive: true })
       await strategySelect(page).screenshot({ path: join(SHOTS, 'after-strategy.png') })
     }
-  })
+  }, SLOW)
 
   test('the neighbouring strategies are unchanged', async () => {
     // Adding a case must not drop the existing ones.
     for (const value of ['inherit', 'fallback', 'round-robin', 'sticky', 'tokenmaxxing', 'cascade']) {
       await expect(strategySelect(page).locator(`option[value="${value}"]`).count()).resolves.toBe(1)
     }
-  })
+  }, SLOW)
 })
