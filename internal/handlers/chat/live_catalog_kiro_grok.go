@@ -2,8 +2,6 @@ package chat
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,6 +16,7 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 // ---- Kiro (AWS CodeWhisperer ListAvailableModels) ----
@@ -25,15 +24,10 @@ import (
 // kiroFingerprintHeaders mirrors upstream buildKiroFingerprintHeaders: the
 // upstream rejects requests whose User-Agent does not look like Kiro IDE.
 func kiroFingerprintHeaders(seed, accessToken string) map[string]string {
-	sum := sha256.Sum256([]byte(seed))
-	machineID := hex.EncodeToString(sum[:])
-	userAgent := fmt.Sprintf(
-		"aws-sdk-js/%s ua/2.1 os/%s#%s lang/js md/nodejs#%s api/codewhispererruntime#%s m/N,E KiroIDE-%s-%s",
-		kiroRuntimeSDKVer, kiroAgentOS, kiroAgentOSVersion, kiroNodeVersion, kiroRuntimeSDKVer, kiroIDEVersion, machineID,
-	)
+	userAgent, amzUserAgent := kiroidentity.Headers(seed, "runtime")
 	return map[string]string{
 		"User-Agent":                  userAgent,
-		"x-amz-user-agent":            fmt.Sprintf("aws-sdk-js/%s KiroIDE-%s-%s", kiroRuntimeSDKVer, kiroIDEVersion, machineID),
+		"x-amz-user-agent":            amzUserAgent,
 		"x-amzn-kiro-agent-mode":      "vibe",
 		"x-amzn-codewhisperer-optout": "true",
 		"amz-sdk-request":             "attempt=1; max=1",
@@ -67,19 +61,7 @@ type kiroRawModel struct {
 
 func (h *ChatHandler) fetchKiroLiveCatalog(ctx context.Context, conn *models.ProviderConnection, connData *shared.ConnectionData, accessToken string) []LiveModel {
 	profileArn, _ := connData.ProviderSpecificData["profileArn"].(string)
-	seed, _ := connData.ProviderSpecificData["clientId"].(string)
-	if seed == "" {
-		seed = liveCatalogRefreshToken(conn)
-	}
-	if seed == "" {
-		seed = profileArn
-	}
-	if seed == "" {
-		seed = accessToken
-	}
-	if seed == "" {
-		seed = "kiro-anonymous"
-	}
+	seed := kiroidentity.Seed(connData.ProviderSpecificData, liveCatalogRefreshToken(conn), accessToken)
 
 	query := url.Values{"origin": []string{"AI_EDITOR"}}
 	if profileArn != "" {
@@ -105,6 +87,14 @@ func (h *ChatHandler) fetchKiroLiveCatalog(ctx context.Context, conn *models.Pro
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		if providers.LooksLikeAccountSuspension(resp.StatusCode, extractErrorText(errBody)) {
+			h.haltProviderOnSuspension(ctx, "kiro", "ListAvailableModels", conn, &upstreamError{
+				StatusCode: resp.StatusCode,
+				Body:       errBody,
+			})
+			return nil
+		}
 		log.Warn("models", "kiro catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}

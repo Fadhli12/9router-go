@@ -287,7 +287,7 @@ func TestBuildKiroCreateResponseHeaders(t *testing.T) {
 		"Authorization":               "Bearer access-token",
 		"x-amzn-kiro-origin":          "AI_EDITOR",
 		"x-amzn-codewhisperer-optout": "true",
-		"User-Agent":                  "KiroIDE-1.4.154-KiroIDE/acp-client",
+		"User-Agent":                  "KiroIDE-1.7.2-KiroIDE/acp-client",
 		"x-amzn-kiro-attempt":         "1;max=3",
 		"x-amzn-kiro-profile":         "arn:p",
 		"TokenType":                   "API_KEY",

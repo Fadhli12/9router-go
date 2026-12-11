@@ -38,7 +38,7 @@ func assertKiroIdentityHeaders(t *testing.T, tr *captureTransport) {
 		t.Fatalf("expected exactly one refresh request, got %d", tr.calls)
 	}
 	for name, value := range map[string]string{"User-Agent": tr.ua, "x-amz-user-agent": tr.amzUA} {
-		if !strings.Contains(value, "KiroIDE-1.4.154-") {
+		if !strings.Contains(value, "KiroIDE-1.7.2-") {
 			t.Errorf("%s missing KiroIDE identity: %q", name, value)
 		}
 		if strings.Contains(value, "kiro-cli/1.0.0") {
