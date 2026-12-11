@@ -46,6 +46,16 @@ func TestLooksLikeAccountSuspension_Verdicts(t *testing.T) {
 			status: http.StatusForbidden,
 			text:   "ACCOUNT SUSPENDED",
 		},
+		{
+			name:   "kiro temporarily_suspended verdict",
+			status: http.StatusForbidden,
+			text:   "Your User ID is temporarily suspended. We detected unusual user activity and locked it as a security precaution. To restore access, please contact our support team to verify your identity: https://support.aws.amazon.com/#/contacts/kiro kiro:temporarily_suspended",
+		},
+		{
+			name:   "kiro user id temporarily is suspended verdict",
+			status: http.StatusForbidden,
+			text:   `{"message":"Your User ID (44f85488-f0a1-7020-2d82-5d2deebc757d) temporarily is suspended. We've locked your account as a security precaution. To restore access, please contact our support team to verify your identity: https://app.kiro.dev/account/usage?support_form","reason":null}`,
+		},
 	}
 
 	for _, tt := range tests {

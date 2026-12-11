@@ -128,6 +128,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			// one worker per process, shared by the endpoints and this loop, so
 			// a "Sync now" press and the periodic pass cannot overlap.
 			dashboard.StartJailbreakSync(p.Repo, shutdown.Context())
+			// Auto-detect Kiro IDE's latest stable desktop release on boot and
+			// hourly so outbound KiroIDE-<version> headers never drift behind
+			// Kiro's official release.
+			startKiroReleaseWatch(shutdown.Context())
 			oauth.StartBackgroundRefresh(shutdown.Context(), p.Repo)
 			// Claim Qoder daily credits on boot and every 30 minutes.
 			startQoderCheckin(shutdown.Context(), p.Repo, config.ResolveDataDir())

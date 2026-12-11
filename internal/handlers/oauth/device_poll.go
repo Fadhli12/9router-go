@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 func kilocodePoll(ctx context.Context, code string) (deviceTokens, error) {
@@ -171,6 +173,9 @@ func kiroProfileArn(ctx context.Context, accessToken string) string {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Authorization", "Bearer "+accessToken)
+	ua, amzUA := kiroidentity.Headers(accessToken, "runtime")
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("x-amz-user-agent", amzUA)
 	resp, err := deviceClient.Do(req)
 	if err != nil {
 		return ""

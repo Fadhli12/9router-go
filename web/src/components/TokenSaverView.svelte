@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte'
+  import { onMount, untrack } from 'svelte'
   import Card from '../lib/ui/Card.svelte'
   import Toggle from '../lib/ui/Toggle.svelte'
   import TokenSaverHeadroom from './token-saver/TokenSaverHeadroom.svelte'
@@ -98,25 +98,27 @@
   // Sync props from settings
   $effect(() => {
     if (settings) {
-      if (typeof settings.toolDedupEnabled === 'boolean') toolDedupEnabled = settings.toolDedupEnabled
-      if (typeof settings.compactEnabled === 'boolean') compactEnabled = settings.compactEnabled
-      if (typeof settings.safeCleanupEnabled === 'boolean') safeCleanupEnabled = settings.safeCleanupEnabled
+      untrack(() => {
+        if (typeof settings.toolDedupEnabled === 'boolean') toolDedupEnabled = settings.toolDedupEnabled
+        if (typeof settings.compactEnabled === 'boolean') compactEnabled = settings.compactEnabled
+        if (typeof settings.safeCleanupEnabled === 'boolean') safeCleanupEnabled = settings.safeCleanupEnabled
 
-      if (typeof settings.headroomEnabled === 'boolean') headroomEnabled = settings.headroomEnabled
-      if (typeof settings.headroomAutostart === 'boolean') headroomAutostart = settings.headroomAutostart
+        if (typeof settings.headroomEnabled === 'boolean') headroomEnabled = settings.headroomEnabled
+        if (typeof settings.headroomAutostart === 'boolean') headroomAutostart = settings.headroomAutostart
 
-      if (typeof settings.ponytailEnabled === 'boolean') ponytailEnabled = settings.ponytailEnabled
-      if (typeof settings.ponytailLevel === 'string' && settings.ponytailLevel) ponytailLevel = settings.ponytailLevel
-      if (typeof settings.adhdEnabled === 'boolean') adhdEnabled = settings.adhdEnabled
-      if (typeof settings.adhdLevel === 'string' && settings.adhdLevel) adhdLevel = settings.adhdLevel
-      if (typeof settings.systemPromptEnabled === 'boolean') systemPromptEnabled = settings.systemPromptEnabled
-      if (typeof settings.reaAllowEnabled === 'boolean') reaAllowEnabled = settings.reaAllowEnabled
-      if (typeof settings.systemPromptPrefix === 'string') systemPromptPrefix = settings.systemPromptPrefix
-      if (typeof settings.systemPromptSuffix === 'string') systemPromptSuffix = settings.systemPromptSuffix
-      if (typeof settings.semanticCacheEnabled === 'boolean') semanticCacheEnabled = settings.semanticCacheEnabled
-      if (typeof settings.promptCacheEnabled === 'boolean') promptCacheEnabled = settings.promptCacheEnabled
-      if (typeof settings.semanticCacheTTL === 'number' && settings.semanticCacheTTL > 0) semanticCacheTTL = String(settings.semanticCacheTTL)
-      if (typeof settings.semanticCacheMaxEntries === 'number' && settings.semanticCacheMaxEntries > 0) semanticCacheMaxEntries = String(settings.semanticCacheMaxEntries)
+        if (typeof settings.ponytailEnabled === 'boolean') ponytailEnabled = settings.ponytailEnabled
+        if (typeof settings.ponytailLevel === 'string' && settings.ponytailLevel) ponytailLevel = settings.ponytailLevel
+        if (typeof settings.adhdEnabled === 'boolean') adhdEnabled = settings.adhdEnabled
+        if (typeof settings.adhdLevel === 'string' && settings.adhdLevel) adhdLevel = settings.adhdLevel
+        if (typeof settings.systemPromptEnabled === 'boolean') systemPromptEnabled = settings.systemPromptEnabled
+        if (typeof settings.reaAllowEnabled === 'boolean') reaAllowEnabled = settings.reaAllowEnabled
+        if (typeof settings.systemPromptPrefix === 'string') systemPromptPrefix = settings.systemPromptPrefix
+        if (typeof settings.systemPromptSuffix === 'string') systemPromptSuffix = settings.systemPromptSuffix
+        if (typeof settings.semanticCacheEnabled === 'boolean') semanticCacheEnabled = settings.semanticCacheEnabled
+        if (typeof settings.promptCacheEnabled === 'boolean') promptCacheEnabled = settings.promptCacheEnabled
+        if (typeof settings.semanticCacheTTL === 'number' && settings.semanticCacheTTL > 0) semanticCacheTTL = String(settings.semanticCacheTTL)
+        if (typeof settings.semanticCacheMaxEntries === 'number' && settings.semanticCacheMaxEntries > 0) semanticCacheMaxEntries = String(settings.semanticCacheMaxEntries)
+      })
     }
   })
 

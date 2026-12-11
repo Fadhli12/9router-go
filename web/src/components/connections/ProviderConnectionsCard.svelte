@@ -179,11 +179,11 @@
   })
 
   // Custom models are appended to the registry list, the same order the models
-  // section shows. Only antigravity renders the ban check, so only it pays for
-  // the fetch.
+  // section shows. Only antigravity and kiro render the ban check, so only they
+  // pay for the fetch.
   $effect(() => {
     const pid = providerId
-    if (pid !== 'antigravity') return
+    if (pid !== 'antigravity' && pid !== 'kiro') return
     untrack(async () => {
       const data = await fetchProviderModelsData(pid, PROVIDER_ID_TO_ALIAS[pid] || pid)
       if (pid !== providerId) return
@@ -1010,13 +1010,10 @@
     </div>
 
     <!-- Ban check: one real request per account, because a token-only probe
-         cannot answer it. A suspended Google account still refreshes its OAuth
-         token, so "Test connection" reports success on an account that cannot
-         serve anything. -->
-    <!-- Antigravity only: the drift guard that makes this safe to click
-         (antigravityDriftFor) returns nil for every other provider, so the row
-         would render there with no guard behind it at all. -->
-    {#if providerId === 'antigravity' && providerConnections.length > 0}
+         cannot answer it. A suspended Google or Kiro account still refreshes its
+         OAuth token, so "Test connection" reports success on an account that
+         cannot serve anything. -->
+    {#if (providerId === 'antigravity' || providerId === 'kiro') && providerConnections.length > 0}
       <div class="mb-4 rounded-lg border border-border-subtle bg-surface px-3 py-2.5">
         <!-- Right-aligned to sit on the same edge as Custom headers above and
              Sensor Email below; left-aligned it lined up with nothing. -->
@@ -1663,7 +1660,7 @@
                         disabled={isTestingOneByOne || status?.state === 'testing'}
                         onSelect={() => refreshOneConnection(conn)}
                       />
-                      {#if providerId === 'antigravity'}
+                      {#if providerId === 'antigravity' || providerId === 'kiro'}
                         <MenuItem
                           label="Check ban"
                           icon="gavel"

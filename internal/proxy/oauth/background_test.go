@@ -67,6 +67,16 @@ func TestSelectConnectionsNeedingRefresh(t *testing.T) {
 			conn: mk("c8", "oauth", `{"refreshToken":"rt","expiresAt":"`+now.Add(time.Minute).UTC().Format(time.RFC3339)+`","oauthLockedUntil":"soon"}`),
 			want: true,
 		},
+		{
+			name: "active rateLimitedUntil skips background refresh",
+			conn: mk("c9", "oauth", `{"refreshToken":"rt","expiresAt":"`+now.Add(time.Minute).UTC().Format(time.RFC3339)+`","rateLimitedUntil":"`+now.Add(24*time.Hour).UTC().Format(time.RFC3339)+`"}`),
+			want: false,
+		},
+		{
+			name: "suspended lastError skips background refresh",
+			conn: mk("c10", "oauth", `{"refreshToken":"rt","expiresAt":"`+now.Add(time.Minute).UTC().Format(time.RFC3339)+`","lastError":{"status":403,"message":"Your User ID is temporarily suspended. We detected unusual user activity and locked it as a security precaution. kiro:temporarily_suspended"}}`),
+			want: false,
+		},
 	}
 
 	for _, tt := range tests {

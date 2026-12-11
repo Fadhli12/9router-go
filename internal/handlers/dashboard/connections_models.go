@@ -510,7 +510,7 @@ func (h *DashboardHandler) writeConnectionModels(w http.ResponseWriter, r *http.
 			token = connData.AccessToken
 		}
 		if token == "" {
-			handlerutil.WriteJSONError(w, http.StatusUnauthorized, "no API key configured")
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "no API key configured")
 			return
 		}
 		headers := map[string]string{"Authorization": "Bearer " + token}

@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 func fetchCodeBuddyIntlUsage(ctx context.Context, accessToken, apiKey string) usageResult {
@@ -237,16 +239,18 @@ func fetchKiroUsage(ctx context.Context, accessToken string, psd map[string]any)
 	if profileARN != "" {
 		qParams.Set("profileArn", profileARN)
 	}
+	seed := kiroidentity.Seed(psd, "", accessToken)
+	kiroUA, kiroAmzUA := kiroidentity.Headers(seed, "runtime")
 	base := map[string]string{
-		"Authorization": "Bearer " + accessToken,
-		"Accept":        "application/json",
+		"Authorization":    "Bearer " + accessToken,
+		"Accept":           "application/json",
+		"User-Agent":       kiroUA,
+		"x-amz-user-agent": kiroAmzUA,
 	}
 	cwGetHeaders := map[string]string{}
 	for k, v := range base {
 		cwGetHeaders[k] = v
 	}
-	cwGetHeaders["x-amz-user-agent"] = "aws-sdk-js/1.0.0 KiroIDE"
-	cwGetHeaders["user-agent"] = "aws-sdk-js/1.0.0 KiroIDE"
 	for k, v := range extra {
 		cwGetHeaders[k] = v
 	}

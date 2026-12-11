@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -226,5 +227,59 @@ func TestKiroMachineIDRefreshSeedPrecedence(t *testing.T) {
 	}
 	if got != kiroidentity.MachineID("rt") {
 		t.Errorf("refreshToken seed mismatch: %q", got)
+	}
+}
+
+type kiroStatusTransport struct {
+	hosts  []string
+	status int
+	body   string
+}
+
+func (tr *kiroStatusTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	tr.hosts = append(tr.hosts, r.URL.Host)
+	return &http.Response{
+		StatusCode: tr.status,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(tr.body)),
+		Request:    r,
+	}, nil
+}
+
+func TestForwardKiro_DoesNotRotateSurfacesOnSuspensionOrMonthlyLimit(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "403 account suspension stops on first surface",
+			status: http.StatusForbidden,
+			body:   `{"message":"Your User ID is temporarily suspended. We detected unusual user activity and locked it as a security precaution.","reason":"TEMPORARILY_SUSPENDED"}`,
+		},
+		{
+			name:   "402 monthly request count stops on first surface",
+			status: http.StatusPaymentRequired,
+			body:   `{"message":"You have reached the limit.","reason":"MONTHLY_REQUEST_COUNT"}`,
+		},
+		{
+			name:   "400 payload error stops on first surface",
+			status: http.StatusBadRequest,
+			body:   `{"message":"Improperly formed request.","reason":"REQUEST_BODY_INVALID"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := &kiroStatusTransport{status: tt.status, body: tt.body}
+			client := &http.Client{Transport: tr}
+			_, err := ForwardKiro(context.Background(), client, &providers.ProviderConfig{}, "token", []byte(`{}`), false, nil)
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			if len(tr.hosts) != 1 {
+				t.Fatalf("hosts tried = %v (count %d), want 1: terminal verdict must not triple-tap all Kiro gateways", tr.hosts, len(tr.hosts))
+			}
+		})
 	}
 }

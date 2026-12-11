@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -180,6 +181,10 @@ func ForwardKiro(ctx context.Context, client *http.Client, cfg *providers.Provid
 		resp, err := DoRequest(ctx, client, "POST", endpoint, headers, clean)
 		if err != nil {
 			lastErr = err
+			var ue *UpstreamError
+			if errors.As(err, &ue) && !kiroShouldRetryNextSurface(ue) {
+				return nil, err
+			}
 			if last {
 				return nil, err
 			}
@@ -245,6 +250,26 @@ func kiroEndpointFallbackStatus(status int) bool {
 	return status == http.StatusUnauthorized ||
 		status == http.StatusForbidden ||
 		status == http.StatusNotFound
+}
+
+// kiroShouldRetryNextSurface reports whether an upstream HTTP error from one
+// Kiro surface should advance to the next surface in kiroEndpoints.
+//   - 400 (bad payload) and 402 (monthly quota exhausted) are terminal.
+//   - 403 carrying an account suspension verdict is terminal: the account itself
+//     is locked, so dialling codewhisperer.* and kiro.dev with the same token
+//     only triples the rejected calls against AWS.
+//   - 401/403 (surface auth mismatch), 404, 429, and 5xx advance to the next surface.
+func kiroShouldRetryNextSurface(ue *UpstreamError) bool {
+	if ue == nil {
+		return true
+	}
+	if ue.StatusCode == http.StatusForbidden && providers.LooksLikeAccountSuspension(ue.StatusCode, string(ue.Body)) {
+		return false
+	}
+	if ue.StatusCode == http.StatusTooManyRequests || ue.StatusCode >= 500 {
+		return true
+	}
+	return kiroEndpointFallbackStatus(ue.StatusCode)
 }
 
 // kiroServiceRegions limits regionalization to regions that AWS service host

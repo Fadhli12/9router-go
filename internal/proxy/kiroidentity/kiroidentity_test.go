@@ -8,12 +8,14 @@ import (
 )
 
 func TestIDEVersion(t *testing.T) {
-	if IDEVersion != "1.4.154" {
-		t.Errorf("IDEVersion = %q, want 1.4.154", IDEVersion)
+	if IDEVersion != "1.7.2" {
+		t.Errorf("IDEVersion = %q, want 1.7.2", IDEVersion)
 	}
 }
 
 func TestHeadersExact(t *testing.T) {
+	ResetActiveIDEVersion()
+	t.Cleanup(ResetActiveIDEVersion)
 	const seed = "test-seed"
 	sum := sha256.Sum256([]byte(seed))
 	id := hex.EncodeToString(sum[:])
@@ -28,15 +30,15 @@ func TestHeadersExact(t *testing.T) {
 			name:   "streaming",
 			client: "streaming",
 			wantUA: "aws-sdk-js/1.0.0 ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 " +
-				"api/codewhispererstreaming#1.0.0 m/E KiroIDE-1.4.154-" + id,
-			wantAmzUA: "aws-sdk-js/1.0.0 KiroIDE-1.4.154-" + id,
+				"api/codewhispererstreaming#1.0.0 m/E KiroIDE-1.7.2-" + id,
+			wantAmzUA: "aws-sdk-js/1.0.0 KiroIDE-1.7.2-" + id,
 		},
 		{
 			name:   "runtime",
 			client: "runtime",
 			wantUA: "aws-sdk-js/1.0.0 ua/2.1 os/windows#10.0.26200 lang/js md/nodejs#22.21.1 " +
-				"api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.4.154-" + id,
-			wantAmzUA: "aws-sdk-js/1.0.0 KiroIDE-1.4.154-" + id,
+				"api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.7.2-" + id,
+			wantAmzUA: "aws-sdk-js/1.0.0 KiroIDE-1.7.2-" + id,
 		},
 	}
 	for _, tt := range tests {
@@ -81,6 +83,8 @@ func TestSeedPrecedence(t *testing.T) {
 		{name: "accessToken next", refreshToken: "", accessToken: "at", want: "at"},
 		{name: "anonymous", want: "kiro-anonymous"},
 		{name: "empty clientId skipped", psd: map[string]any{"clientId": "  "}, refreshToken: "rt", want: "rt"},
+		{name: "refreshToken in connData wins over shared profileArn", psd: map[string]any{"refreshToken": "conn-rt", "providerSpecificData": map[string]any{"profileArn": "arn"}}, accessToken: "at", want: "conn-rt"},
+		{name: "nested clientId in providerSpecificData wins", psd: map[string]any{"refreshToken": "conn-rt", "providerSpecificData": map[string]any{"clientId": "nested-cid", "profileArn": "arn"}}, accessToken: "at", want: "nested-cid"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -92,11 +96,35 @@ func TestSeedPrecedence(t *testing.T) {
 }
 
 func TestHeadersCarryVersionForAnyClient(t *testing.T) {
+	ResetActiveIDEVersion()
+	t.Cleanup(ResetActiveIDEVersion)
 	ua, amzUA := Headers("seed", "unknown-client")
-	if !strings.Contains(ua, "KiroIDE-1.4.154-") {
+	if !strings.Contains(ua, "KiroIDE-1.7.2-") {
 		t.Errorf("streaming UA missing version: %q", ua)
 	}
-	if !strings.Contains(amzUA, "KiroIDE-1.4.154-") {
+	if !strings.Contains(amzUA, "KiroIDE-1.7.2-") {
 		t.Errorf("amz UA missing version: %q", amzUA)
+	}
+}
+
+func TestSetActiveIDEVersionOnlyAdvances(t *testing.T) {
+	ResetActiveIDEVersion()
+	t.Cleanup(ResetActiveIDEVersion)
+
+	if SetActiveIDEVersion("1.4.154") {
+		t.Error("older version must not downgrade ActiveIDEVersion")
+	}
+	if SetActiveIDEVersion("1.7.2") {
+		t.Error("equal version must not report an update")
+	}
+	if !SetActiveIDEVersion("1.8.0") {
+		t.Error("newer version must advance ActiveIDEVersion")
+	}
+	if got := ActiveIDEVersion(); got != "1.8.0" {
+		t.Errorf("ActiveIDEVersion() = %q, want 1.8.0", got)
+	}
+	ua, _ := Headers("seed", "streaming")
+	if !strings.Contains(ua, "KiroIDE-1.8.0-") {
+		t.Errorf("Headers did not pick up updated ActiveIDEVersion: %q", ua)
 	}
 }

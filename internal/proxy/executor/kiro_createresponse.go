@@ -13,6 +13,7 @@ import (
 	json "encoding/json/v2"
 
 	"9router/proxy/internal/proxy"
+	"9router/proxy/internal/proxy/kiroidentity"
 )
 
 // Kiro CreateResponse (/v1/responses) fallback ported from upstream
@@ -23,7 +24,7 @@ import (
 // generic 429 account cooldown / combo failover behavior.
 
 const (
-	kiroCreateResponseACPUserAgent = "KiroIDE-1.4.154-KiroIDE/acp-client"
+	kiroCreateResponseACPUserAgent = "KiroIDE-" + kiroidentity.IDEVersion + "-KiroIDE/acp-client"
 	kiroCreateResponseMarker       = "USER_REQUEST_RATE_EXCEEDED"
 )
 
@@ -335,7 +336,7 @@ func buildKiroCreateResponseHeaders(token string, psd map[string]any, body []byt
 		"Authorization":               "Bearer " + token,
 		"x-amzn-kiro-origin":          "AI_EDITOR",
 		"x-amzn-codewhisperer-optout": "true",
-		"User-Agent":                  kiroCreateResponseACPUserAgent,
+		"User-Agent":                  kiroidentity.ACPUserAgent(),
 		"x-amzn-kiro-attempt":         "1;max=3",
 	}
 	profileArn := ""

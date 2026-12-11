@@ -198,6 +198,16 @@ var accountSuspensionPatterns = []string{
 	"suspended for this account",
 	"banned in this account",
 	"terminated in this account",
+	// Observed on Kiro / AWS CodeWhisperer suspensions:
+	//   "Your User ID is temporarily suspended. We detected unusual user activity
+	//    and locked it as a security precaution... kiro:temporarily_suspended"
+	//   "Your User ID (...) temporarily is suspended. We've locked your account
+	//    as a security precaution..."
+	"temporarily suspended",
+	"temporarily is suspended",
+	"temporarily_suspended",
+	"locked your account as a security precaution",
+	"unusual user activity and locked it as a security precaution",
 }
 
 // suspensionNegationPatterns are the phrasings that mention a suspension in
@@ -311,6 +321,14 @@ var ProviderErrorRules = map[string][]ErrorRule{
 	// cloudcode-pa domain, which is what parks the account for 24h.
 	"antigravity": {
 		{Text: "disabled in this account for violation", CooldownMs: cooldownBannedAccount},
+	},
+	"kiro": {
+		{Text: "temporarily_suspended", CooldownMs: cooldownBannedAccount},
+		{Text: "temporarily suspended", CooldownMs: cooldownBannedAccount},
+		{Text: "temporarily is suspended", CooldownMs: cooldownBannedAccount},
+		{Text: "locked your account as a security precaution", CooldownMs: cooldownBannedAccount},
+		{Text: "monthly_request_count", CooldownMs: cooldownPayment, Quota: true},
+		{Text: "you have reached the limit", CooldownMs: cooldownPayment, Quota: true},
 	},
 	// NVIDIA NIM answers 400 with "degraded" when the cluster behind one
 	// model is unhealthy (upstream 2275bc0d). The credential is fine and

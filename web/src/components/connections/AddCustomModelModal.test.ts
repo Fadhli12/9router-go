@@ -98,4 +98,9 @@ describe('explicit custom model type', () => {
     // filed as speech-to-text and then vanished from the chat listing.
     expect(customModelKeyFor('oc', 'gpt-4o-audio-preview', 'llm')).toBe('oc|gpt-4o-audio-preview|llm')
   })
+
+  it('keeps model card test, disable, and delete action icons always visible on desktop', () => {
+    expect(MODELS_SRC).not.toContain('sm:opacity-0')
+    expect(MODELS_SRC).not.toContain('sm:group-hover:opacity-100')
+  })
 })

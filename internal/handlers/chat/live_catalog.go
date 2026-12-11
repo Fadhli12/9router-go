@@ -15,6 +15,8 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/proxy/kiroidentity"
+	"9router/proxy/internal/resilience"
 )
 
 // Live model discovery for /v1/models, ported from the upstream
@@ -30,11 +32,11 @@ const (
 	liveCatalogNegTTL    = 60 * time.Second
 	liveCatalogFastHTTP  = 10 * time.Second
 	kiroCatalogHTTP      = 30 * time.Second
-	kiroRuntimeSDKVer    = "1.0.0"
-	kiroAgentOS          = "windows"
-	kiroAgentOSVersion   = "10.0.26200"
-	kiroNodeVersion      = "22.21.1"
-	kiroIDEVersion       = "0.10.32"
+	kiroRuntimeSDKVer    = kiroidentity.SDKVersion
+	kiroAgentOS          = kiroidentity.AgentOS
+	kiroAgentOSVersion   = kiroidentity.AgentOSVersion
+	kiroNodeVersion      = kiroidentity.NodeVersion
+	kiroIDEVersion       = kiroidentity.IDEVersion
 	kiroDefaultRegion    = "us-east-1"
 	kiroDefaultContext   = 200_000
 	grokCLIBaseURL       = "https://cli-chat-proxy.grok.com/v1"
@@ -168,8 +170,12 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 	if conn == nil || connData == nil {
 		return nil
 	}
-	// A cancelled request must not start detached catalog work.
+	// A cancelled request must not start any catalog work, including the
+	// detached flight below: check before there is anything to launch.
 	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
+	if resilience.IsProviderSuspended(providers.ResolveAlias(providerID)) {
 		return nil
 	}
 	if pinnedEnabledModels(connData) {
@@ -275,7 +281,7 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 		// only bound on the request.
 		flightCtx := context.WithoutCancel(ctx)
 		discovered := fetch(flightCtx, accessToken)
-		if len(discovered) == 0 && liveCatalogRefreshToken(conn) != "" {
+		if len(discovered) == 0 && liveCatalogRefreshToken(conn) != "" && !resilience.IsProviderSuspended(providers.ResolveAlias(providerID)) {
 			// Upstream refreshes the credential on 401/403 and retries once.
 			if refreshed, _, rErr := h.forceRefreshOAuthToken(conn.ID); rErr == nil && refreshed != "" {
 				discovered = fetch(flightCtx, refreshed)

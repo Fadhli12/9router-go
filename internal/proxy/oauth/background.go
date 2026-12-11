@@ -13,6 +13,7 @@ import (
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/resilience"
 )
 
 // Refresh when expiry is within 30 minutes (upstream BACKGROUND_REFRESH_LEAD_MS parity).
@@ -27,12 +28,13 @@ const (
 	defaultBackgroundExpiresIn = 3600
 )
 
-// sensitiveProviders mirrors upstream SENSITIVE_PROVIDERS: Google Cloud accounts
-// get a longer gap between refreshes to avoid bursting the token endpoint.
+// sensitiveProviders mirrors upstream SENSITIVE_PROVIDERS: Google Cloud and Kiro
+// accounts get a longer gap between refreshes to avoid bursting the token endpoint.
 var sensitiveProviders = map[string]bool{
 	"antigravity": true,
 	"gemini-cli":  true,
 	"agy-acp":     true,
+	"kiro":        true,
 }
 
 var (
@@ -59,10 +61,13 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 			continue
 		}
 		var data struct {
-			AccessToken  string         `json:"accessToken"`
-			RefreshToken string         `json:"refreshToken"`
-			ExpiresAt    string         `json:"expiresAt"`
-			PSD          map[string]any `json:"providerSpecificData"`
+			AccessToken        string         `json:"accessToken"`
+			RefreshToken       string         `json:"refreshToken"`
+			ExpiresAt          string         `json:"expiresAt"`
+			RateLimitedUntil   string         `json:"rateLimitedUntil"`
+			AccountLockedUntil string         `json:"accountLockedUntil"`
+			LastError          any            `json:"lastError"`
+			PSD                map[string]any `json:"providerSpecificData"`
 		}
 		if c.Data != "" {
 			_ = json.Unmarshal([]byte(c.Data), &data)
@@ -73,10 +78,26 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 		if strings.TrimSpace(data.RefreshToken) == "" {
 			continue
 		}
+		if resilience.IsProviderSuspended(providers.ResolveAlias(c.Provider)) {
+			continue
+		}
 		// A grant the provider already rejected is not retried on every tick:
 		// the account stays parked until its cooldown expires, or until it is
 		// re-logged in and the row is rewritten.
 		if until, ok := db.ConnectionOAuthLockUntil(c.Data); ok && until.After(now) {
+			continue
+		}
+		// An account parked for a spent monthly quota or rate-limit window, or
+		// flagged as suspended in lastError, should not be background-refreshed
+		// every 30 minutes while idle: refreshing 30+ parked accounts in a loop
+		// generates >1,400 daily token refreshes from one IP with zero traffic.
+		if until, err := time.Parse(time.RFC3339, strings.TrimSpace(data.RateLimitedUntil)); err == nil && until.After(now) {
+			continue
+		}
+		if until, err := time.Parse(time.RFC3339, strings.TrimSpace(data.AccountLockedUntil)); err == nil && until.After(now) {
+			continue
+		}
+		if connectionLastErrorLooksSuspended(data.LastError) {
 			continue
 		}
 		exp, err := time.Parse(time.RFC3339, strings.TrimSpace(data.ExpiresAt))
@@ -94,6 +115,18 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 		}
 	}
 	return out
+}
+
+func connectionLastErrorLooksSuspended(lastErr any) bool {
+	switch v := lastErr.(type) {
+	case string:
+		return providers.LooksLikeAccountSuspension(0, v)
+	case map[string]any:
+		if msg, ok := v["message"].(string); ok {
+			return providers.LooksLikeAccountSuspension(0, msg)
+		}
+	}
+	return false
 }
 
 // StartBackgroundRefresh launches the proactive OAuth token refresh loop
