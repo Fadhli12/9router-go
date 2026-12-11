@@ -121,6 +121,24 @@ type ChatHandler struct {
 	// SessionAffinity pins client sessions to upstream connection accounts.
 	sessionAffinityMu sync.Mutex
 	SessionAffinity   *SessionAffinityStore
+
+	// tierPin keeps a tool turn on the child and model that opened it. Keyed by
+	// session plus conversation fingerprint, bounded by TTL and entry count.
+	tierPinMu sync.Mutex
+	tierPin   map[string]tierPinEntry
+}
+
+// tierPinEntry is one conversation's tier selection for the active tool turn.
+type tierPinEntry struct {
+	Tier  tierName
+	Child string
+	Model string
+	// Reasoning is the automatic level requested when the turn opened. A
+	// continuation reuses it even if the combo's tierReasoning map changed
+	// mid-turn: the model that saw the tool call keeps the effort it planned
+	// under. Empty means the turn had no automatic reasoning.
+	Reasoning string
+	LastUsed  time.Time
 }
 
 // Type aliases for shared types

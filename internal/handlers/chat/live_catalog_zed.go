@@ -57,6 +57,7 @@ func (h *ChatHandler) fetchZedLiveCatalog(ctx context.Context, conn *models.Prov
 				Thinking:           m.SupportsThinking,
 				Agentic:            m.SupportsTools,
 				Vision:             m.SupportsImages,
+				VisionKnown:        true,
 				ContextWindow:      m.MaxTokenCount,
 				MaxOutput:          m.MaxOutputTokens,
 				ThinkingLevels:     m.EffortLevels,

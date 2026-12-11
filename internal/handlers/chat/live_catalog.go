@@ -63,7 +63,12 @@ type LiveCapabilities struct {
 	// Carrying them here lets the listing publish the provider's own numbers,
 	// so no client has to hard-code an override for a model the provider
 	// already describes.
-	Vision             bool     `json:"vision,omitempty"`
+	Vision bool `json:"vision,omitempty"`
+	// VisionKnown reports that the feed stated Vision explicitly, true or
+	// false. It stays out of the wire schema: without it, false is
+	// indistinguishable from "the feed did not publish vision", and a
+	// consumer must not deny the static catalog on an absent field.
+	VisionKnown        bool     `json:"-"`
 	ContextWindow      int      `json:"contextWindow,omitempty"`
 	MaxOutput          int      `json:"maxOutput,omitempty"`
 	ThinkingLevels     []string `json:"thinkingLevels,omitempty"`
@@ -163,6 +168,10 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 	if conn == nil || connData == nil {
 		return nil
 	}
+	// A cancelled request must not start detached catalog work.
+	if ctx != nil && ctx.Err() != nil {
+		return nil
+	}
 	if pinnedEnabledModels(connData) {
 		return nil
 	}
@@ -254,7 +263,7 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 	// One upstream call per credential even when many requests race a cold
 	// cache: the losers wait for the winner's result instead of each fanning
 	// out to the provider API.
-	result, err, _ := liveCatalogFlight.Do(cacheKey, func() (any, error) {
+	flight := liveCatalogFlight.DoChan(cacheKey, func() (any, error) {
 		if cached, ok := liveCatalogCached(cacheKey); ok {
 			return cached, nil
 		}
@@ -286,11 +295,21 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 		publishLiveModelFormats(providerID, discovered)
 		return discovered, nil
 	})
-	if err != nil || result == nil {
+	// The shared flight keeps running detached from this caller, bounded by
+	// the fetch's own fast-HTTP timeout, so a disconnecting client cannot
+	// cancel work every waiter depends on. This caller stops waiting
+	// immediately instead: it selects its own ctx rather than blocking on the
+	// flight channel.
+	select {
+	case <-ctx.Done():
 		return nil
+	case result := <-flight:
+		if result.Err != nil || result.Val == nil {
+			return nil
+		}
+		discovered, _ := result.Val.([]LiveModel)
+		return discovered
 	}
-	discovered, _ := result.([]LiveModel)
-	return discovered
 }
 
 func liveCatalogKey(providerID string, conn *models.ProviderConnection, connData *shared.ConnectionData) string {

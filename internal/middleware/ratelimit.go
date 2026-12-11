@@ -165,6 +165,12 @@ func RequireRateLimit(rl *RateLimiter, defaults Defaults, usage TokenUsageReader
 			}
 
 			limits := limitsFor(r.Context(), apiKey, defaults, rl.planSource())
+			// Capture the admission-time spend baseline once, for a later
+			// in-request sub-call (the tier classifier) to check against. Only
+			// keys with a lifetime quota or a spend budget pay the allocation.
+			if limits.TokenQuota > 0 || limits.Budget.Armed() {
+				r = r.WithContext(withCallerSpendState(r.Context(), &CallerSpendState{Limits: limits}))
+			}
 			// The budget reader lives on the limiter, and budgetCheck is a
 			// sibling function rather than a closure over it, so the limiter
 			// travels on the request context. It is recorded only when a

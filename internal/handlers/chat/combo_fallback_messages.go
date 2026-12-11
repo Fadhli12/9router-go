@@ -33,8 +33,9 @@ func (h *ChatHandler) handleMessagesComboFallback(ctx context.Context, w http.Re
 	// Messages-endpoint bodies may be Claude-native (top-level system field)
 	// or OpenAI-format (messages array), so detect from the body shape.
 	claudeNative := translatedReq["system"] != nil
-	if h.Repo != nil && comboName != "" {
-		if combo, err := h.Repo.GetComboByName(comboName); err == nil && combo != nil && combo.CustomPrompt != "" {
+	routingCombo := tierRoutingCombo(ctx, comboName)
+	if h.Repo != nil && routingCombo != "" {
+		if combo, err := h.Repo.GetComboByName(routingCombo); err == nil && combo != nil && combo.CustomPrompt != "" {
 			body, err := json.Marshal(translatedReq)
 			if err == nil {
 				if next, did := tokensaver.InjectPrefixSystemPrompt(body, combo.CustomPrompt, claudeNative); did {
@@ -64,7 +65,11 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 	// to subsequent models, no retry pass.
 	var inbandError bool
 	var retry passRetry
-	responseTimeout, timeoutGrace := h.comboTimeoutPolicy(comboName)
+	// routingCombo owns settings and rotation state; requestedCombo stays the
+	// combo the client named for usage audit.
+	routingCombo := tierRoutingCombo(ctx, comboName)
+	requestedCombo := tierRequestedCombo(ctx, comboName)
+	responseTimeout, timeoutGrace := h.comboTimeoutPolicy(routingCombo)
 	modelTimedOut := false
 	// Read once per request, like the chat loop: the member attempt cap is
 	// resolved per provider inside the entry loop.
@@ -82,31 +87,31 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 	} else {
 		// smart, tokenmaxxing, expiry-first, and cascade compute dynamic rankings and override stored order.
 		if strategy == "smart" {
-			ctx, models = h.applySmartRouting(ctx, bodyJSON, comboModels, comboName)
+			ctx, models = h.applySmartRouting(ctx, bodyJSON, comboModels, routingCombo)
 		} else if strategy == "tokenmaxxing" {
 			models = h.applyTokenmaxxingRouting(ctx, comboModels)
 		} else if strategy == "expiry-first" {
 			models = h.applyExpiryFirstRouting(ctx, comboModels)
 		} else if strategy == "cascade" {
 			models = OrderModelsByCascade(comboModels)
-		} else if h.comboRespectsStoredOrder(comboName) {
+		} else if h.comboRespectsStoredOrder(routingCombo) {
 			models = slices.Clone(comboModels)
 		} else {
 			var comboOwn []string
 			if len(adapterModels) > 0 && len(comboModels) >= len(adapterModels) {
 				comboOwn = comboModels[len(adapterModels):]
 			}
-			if narrowed, _, _changed := h.applyIntentRouting(ctx, comboName, comboModels, bodyJSON); _changed {
+			if narrowed, _, _changed := h.applyIntentRouting(ctx, routingCombo, comboModels, bodyJSON); _changed {
 				comboModels = narrowed
 			}
-			models = h.applyComboStrategyForConversation(strategy, comboModels, comboName, stickyLimit, detectNewTurn(bodyJSON), conversationFingerprint(bodyJSON), comboOwn)
+			models = h.applyComboStrategyForConversation(strategy, comboModels, routingCombo, stickyLimit, detectNewTurn(bodyJSON), conversationFingerprint(bodyJSON), comboOwn)
 		}
 		if required := DetectRequiredCapabilities(bodyJSON); len(required) > 0 && len(models) > 0 {
 			reordered := ReorderByCapabilities(models, required)
 			models = reordered
 		}
 		// A model that recently timed out sits out its grace period.
-		models = h.withoutBenchedModels(comboName, models, timeoutGrace)
+		models = h.withoutBenchedModels(routingCombo, models, timeoutGrace)
 		// A request-level provider.order outranks every ranking above: the
 		// strategies reorder by their own logic (smart evaluation, cascade
 		// price, rotation), so the client's steer is reapplied last. Its
@@ -278,7 +283,7 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 				attemptStart := time.Now()
 				msgComboParams := forwardRequestParams{
 					Ctx: fwdCtx, W: targetWriter, Provider: modelInfo.Provider, Model: modelInfo.Model,
-					RequestedModel: comboName, ComboName: comboName, Attempts: attemptCount(ctx),
+					RequestedModel: requestedCombo, ComboName: requestedCombo, Attempts: attemptCount(ctx),
 					ConnectionID: connID, ConnName: connObjName(picked), ConnEmail: connObjEmail(picked),
 					ConnData: connData, Body: upstreamJSON,
 					IsStream: isStream, TranslateResponse: translateResp,
@@ -503,7 +508,7 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 				lastErr = comboTimeoutError()
 				modelTimedOut = true
 				entrySuccess = false
-				h.benchTimedOutModel(comboName, entry, timeoutGrace)
+				h.benchTimedOutModel(routingCombo, entry, timeoutGrace)
 			}
 
 			// A failed smart-pinned model loses its session pin, so the next
@@ -513,6 +518,11 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 			}
 			if inbandError {
 				break
+			}
+			if entrySuccess && !inbandError {
+				if sel, ok := tierRouteSelectionFrom(ctx); ok && sel.Child != "" {
+					h.tierPinUpdateModel(tierDispatchPin(ctx), entry)
+				}
 			}
 			if entrySuccess || ctx.Err() != nil {
 				return
@@ -538,13 +548,14 @@ func (h *ChatHandler) handleMessagesComboFallbackWithVisited(ctx context.Context
 	}
 
 	if lastErr != nil && isRetryableComboError(lastErr) {
-		if fallbackCombos := h.comboFallbackCombos(comboName); len(fallbackCombos) > 0 {
+		if fallbackCombos := h.comboFallbackCombos(routingCombo); len(fallbackCombos) > 0 {
 			if visited == nil {
 				visited = make(map[string]bool)
 			}
 			visited[comboName] = true
+			visited[routingCombo] = true
 			for _, fbComboName := range fallbackCombos {
-				if visited[fbComboName] {
+				if visited[fbComboName] || !h.tierFallbackAllowed(ctx, fbComboName) {
 					continue
 				}
 				if h.Repo == nil {
