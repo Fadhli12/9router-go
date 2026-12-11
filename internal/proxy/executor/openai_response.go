@@ -229,11 +229,22 @@ func sseStream(o sseStreamOpts) error {
 			flusher.Flush()
 		}
 	})
-	// A stream that ends without [DONE] still owes the client its terminal:
-	// the finish chunk may have deferred it waiting for a usage chunk that
-	// never came, or the upstream died mid-turn. Both close here, before the
-	// shutdown [DONE] so the client sees delta+stop then [DONE].
-	if endChunk := translator.EnsureStreamClosed(sessionKey); len(endChunk) > 0 {
+	// A read error is a failed turn, not a finished one: HTTP 200 is already
+	// on the wire, so the only honest report is the Anthropic error event.
+	// Closing the message with EnsureStreamClosed here would fabricate
+	// message_delta + message_stop and the client would keep truncated text
+	// as a complete answer (same rule as the OpenAI relay's abort path).
+	if err != nil && !finished {
+		code, message := proxy.ClassifyStreamAbort(err)
+		_, _ = hw.Write(proxy.BuildStreamErrorBytes(code, message, proxy.SSEFormatClaude))
+		if flusher != nil {
+			flusher.Flush()
+		}
+	} else if endChunk := translator.EnsureStreamClosed(sessionKey); len(endChunk) > 0 {
+		// A stream that ends cleanly without [DONE] still owes the client its
+		// terminal: the finish chunk may have deferred it waiting for a usage
+		// chunk that never came. Close it before the shutdown [DONE] so the
+		// client sees delta+stop then [DONE].
 		_, _ = hw.Write(endChunk)
 		if flusher != nil {
 			flusher.Flush()

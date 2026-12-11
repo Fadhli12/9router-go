@@ -168,10 +168,44 @@ func parseModelsFeedLiveModels(body []byte) []LiveModel {
 			Name:                firstNonEmptyString(entry, "name"),
 			ContextLength:       ctxLen,
 			MaxOutput:           maxOut,
+			Capabilities:        liveVisionCapabilities(entry),
 			CompletionChat:      completionChat,
 			LimitsAuthoritative: ctxLen > 0 || maxOut > 0,
 			Formats:             declaredModelFormats(entry),
 		})
 	}
 	return out
+}
+
+// liveVisionCapabilities reads only the vision fields the models-feed
+// contract states explicitly: capabilities.vision and modalities.input
+// containing "image". Absence stays absence: an entry with neither field gets
+// no capability block, so the static catalog keeps answering. A stated false
+// is preserved through VisionKnown and may deny a static true.
+func liveVisionCapabilities(entry map[string]any) *LiveCapabilities {
+	caps := &LiveCapabilities{}
+	known := false
+	if modalities, ok := entry["modalities"].(map[string]any); ok {
+		if inputs, ok := modalities["input"].([]any); ok {
+			for _, raw := range inputs {
+				if modality, _ := raw.(string); modality == "image" {
+					caps.Vision = true
+					break
+				}
+			}
+			caps.VisionKnown = true
+			known = true
+		}
+	}
+	if block, ok := entry["capabilities"].(map[string]any); ok {
+		if vision, ok := block["vision"].(bool); ok {
+			caps.Vision = vision
+			caps.VisionKnown = true
+			known = true
+		}
+	}
+	if !known {
+		return nil
+	}
+	return caps
 }

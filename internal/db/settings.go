@@ -78,6 +78,37 @@ type ComboStrategy struct {
 	// ContextWindow is the explicit window advertised when ContextWindowMode
 	// is "custom". Zero means "not set" and the combo falls back to min.
 	ContextWindow int `json:"contextWindow,omitempty"`
+
+	// TierChildren maps a task-complexity tier ("low", "medium", "high",
+	// "research") to the combo that serves it. It is read only when Strategy is
+	// "tier-auto"; an unknown tier or an empty child is ignored at parse time.
+	//
+	// This is a custom, operator-facing strategy: upstream 9router has no
+	// complexity-tier contract, so the mapping is data, never a model-name
+	// substring rule, and the tier classifier is the only thing that chooses
+	// among the children.
+	TierChildren map[string]string `json:"tierChildren,omitempty"`
+	// TierClassifierModel is the inexpensive model that classifies a turn.
+	// Empty selects the bounded deterministic classifier, whose decision is
+	// reported as such rather than as a model classification.
+	TierClassifierModel string `json:"tierClassifierModel,omitempty"`
+	// TierClassifierTimeoutMs bounds one classifier call. Zero means
+	// DefaultTierClassifierTimeoutMs.
+	TierClassifierTimeoutMs int `json:"tierClassifierTimeoutMs,omitempty"`
+	// TierClassifierMaxChars bounds the user context sent to the classifier.
+	// Zero means DefaultTierClassifierMaxChars.
+	TierClassifierMaxChars int `json:"tierClassifierMaxChars,omitempty"`
+	// TierFallback is the named tier used when classification fails or answers
+	// outside the allowlist. Empty means "medium".
+	TierFallback string `json:"tierFallback,omitempty"`
+	// TierReasoning maps a task-complexity tier to the answer's reasoning
+	// level. It is off when absent: an existing tier-auto combo keeps exactly
+	// the reasoning its client asked for. When present, a tier with no entry
+	// uses the documented default (low→low, medium→medium, high→high,
+	// research→high); an empty or unknown level omits reasoning for that tier.
+	// The level is a request, resolved against the serving model's declared
+	// thinking levels, never a guarantee that the upstream reasons.
+	TierReasoning map[string]string `json:"tierReasoning,omitempty"`
 }
 
 // BudgetCallsMax is the largest per-window ceiling the settings parser
@@ -491,6 +522,20 @@ func cloneComboStrategies(m map[string]ComboStrategy) map[string]ComboStrategy {
 	}
 	out := make(map[string]ComboStrategy, len(m))
 	for k, v := range m {
+		if v.TierChildren != nil {
+			children := make(map[string]string, len(v.TierChildren))
+			for tk, tv := range v.TierChildren {
+				children[tk] = tv
+			}
+			v.TierChildren = children
+		}
+		if v.TierReasoning != nil {
+			reasoning := make(map[string]string, len(v.TierReasoning))
+			for tk, tv := range v.TierReasoning {
+				reasoning[tk] = tv
+			}
+			v.TierReasoning = reasoning
+		}
 		out[k] = v
 	}
 	return out

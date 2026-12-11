@@ -23,6 +23,12 @@ type ModelInfo struct {
 	Strategy     string   // combo routing strategy: "fallback", "round-robin", "sticky", "fusion"
 	StickyLimit  int      // sticky round-robin: consecutive requests per model before rotating (default 1)
 	JudgeModel   string   // optional judge model for fusion strategy
+	// RoutingCombo names the combo whose strategy and rotation state govern
+	// dispatch when it differs from the combo the client requested. A
+	// tier-auto parent sets it to the selected child, so the child's strategy,
+	// weights, timeout and rotation pool are preserved instead of being
+	// flattened into the parent's.
+	RoutingCombo string
 }
 
 // ConnectionData holds parsed fields from the providerConnections.data JSON blob.
