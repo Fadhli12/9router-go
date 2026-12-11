@@ -290,7 +290,7 @@ func (h *ChatHandler) fetchQoderLiveCatalog(ctx context.Context, conn *models.Pr
 		if name == "" {
 			name = id
 		}
-		caps := &LiveCapabilities{Vision: vision, ContextWindow: ctxLen, MaxOutput: maxOutput}
+		caps := &LiveCapabilities{Vision: vision, VisionKnown: true, ContextWindow: ctxLen, MaxOutput: maxOutput}
 		if reasoning {
 			caps.ThinkingLevels = []string{"high"}
 		}

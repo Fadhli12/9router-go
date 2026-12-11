@@ -115,6 +115,9 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		CacheCreation1hTokens: usage.CacheCreation1hInputTokens,
 		ReasoningTokens:       usage.ReasoningTokens(),
 	})
+	// Synchronous, request-local spend for in-request sub-calls. Same numbers
+	// the row below records, available before the async enqueue.
+	noteLocalSpend(ctx, totalTokens, int64(cost*1_000_000+0.5))
 	metaJSON := fmt.Sprintf(`{"provider":"%s","model":"%s","connectionId":"%s"}`, info.Provider, info.Model, info.ConnectionID)
 
 	// Built only when an Info line will actually be emitted: at LOG_LEVEL=error

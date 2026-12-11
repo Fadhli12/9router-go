@@ -122,6 +122,19 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tier selection happens BEFORE the Responses bridge is built: the bridge
+	// decides native-vs-translate from the model that will actually serve, so
+	// choosing a child after it would leave a heterogeneous parent on the
+	// parent's first member's wire.
+	routeCtx, tierOut, tierErr := h.applyTierAutoRouting(r.Context(), prefs, modelName, modelInfo, body)
+	if tierErr != nil {
+		writeTierError(r.Context(), w, tierErr)
+		return
+	}
+	r = r.WithContext(routeCtx)
+	modelInfo = tierOut.Info
+	writeTierRoutingHeaders(w, tierOut.Decision)
+
 	if !enforceProviderPermission(w, r, modelInfo) {
 		return
 	}
@@ -184,7 +197,19 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		var augmented []string
+		var comboStrategy string
+		var injected []string
+		if modelInfo.RoutingCombo != "" {
+			var tierCapErr error
+			augmented, comboStrategy, injected, tierCapErr = h.applyTierCapacityPolicy(ctx, modelInfo, modelInfo.ComboModels, modelInfo.Strategy, nil, requiredCaps)
+			if tierCapErr != nil {
+				handlerutil.WriteJSONError(w, http.StatusBadRequest, tierCapErr.Error())
+				return
+			}
+		} else {
+			augmented, comboStrategy, injected = h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		}
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.

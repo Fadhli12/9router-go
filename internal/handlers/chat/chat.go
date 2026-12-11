@@ -229,6 +229,17 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Opt-in tier-auto selection runs before the parent's prompt, timeout,
+	// budget and strategy state: the chosen child's contract governs. A
+	// non-tier request returns unchanged.
+	ctx, tierOut, tierErr := h.applyTierAutoRouting(ctx, prefs, modelName, modelInfo, body)
+	if tierErr != nil {
+		writeTierError(ctx, w, tierErr)
+		return
+	}
+	modelInfo = tierOut.Info
+	writeTierRoutingHeaders(w, tierOut.Decision)
+
 	if !enforceProviderPermission(w, r, modelInfo) {
 		return
 	}
@@ -249,7 +260,19 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		var augmented []string
+		var comboStrategy string
+		var injected []string
+		if modelInfo.RoutingCombo != "" {
+			var tierCapErr error
+			augmented, comboStrategy, injected, tierCapErr = h.applyTierCapacityPolicy(ctx, modelInfo, modelInfo.ComboModels, modelInfo.Strategy, nil, requiredCaps)
+			if tierCapErr != nil {
+				handlerutil.WriteJSONError(w, http.StatusBadRequest, tierCapErr.Error())
+				return
+			}
+		} else {
+			augmented, comboStrategy, injected = h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		}
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -270,18 +293,22 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		// let a text-only upstream reject the whole conversation on a block
 		// this turn does not need.
 		body = maybeStripLegacyMediaBytes(body, augmented)
-		if h.comboBudgetExhausted(reqBody.Model) {
+		// The child combo's budget is the one that governs a tier-auto turn;
+		// the parent is only the selector. Non-tier requests keep the
+		// requested combo.
+		budgetCombo := tierRoutingCombo(ctx, reqBody.Model)
+		if h.comboBudgetExhausted(budgetCombo) {
 			// The combo spent its call ceiling inside this window, so it is
 			// withheld rather than reordered: a budget exists to stop the spend
 			// behind the combo, not to try a different model next. The first
 			// member is served as a plain single-model request, which is the
 			// same shape the request would have had without the combo.
-			log.Info("combo", "budget ceiling reached, combo withheld", "combo", reqBody.Model)
-			h.recordComboBudgetCall(reqBody.Model)
+			log.Info("combo", "budget ceiling reached, combo withheld", "combo", budgetCombo)
+			h.recordComboBudgetCall(budgetCombo)
 			h.handleSingleModel(ctx, w, body, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, false)
 			return
 		}
-		h.recordComboBudgetCall(reqBody.Model)
+		h.recordComboBudgetCall(budgetCombo)
 		h.handleComboFallback(ctx, w, body, augmented, comboStrategy, reqBody.Stream, false, reqBody.Model, modelInfo.StickyLimit, injected...)
 		return
 	}

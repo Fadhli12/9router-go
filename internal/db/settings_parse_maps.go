@@ -94,6 +94,37 @@ func applyComboStrategies(s *SettingsData, raw map[string]any) {
 		if cw, ok := vm["contextWindow"].(float64); ok && cw > 0 && cw == float64(int64(cw)) {
 			entry.ContextWindow = int(cw)
 		}
+		if children, ok := vm["tierChildren"].(map[string]any); ok && len(children) > 0 {
+			entry.TierChildren = make(map[string]string, len(children))
+			for tier, child := range children {
+				name, ok := child.(string)
+				if !ok {
+					continue
+				}
+				// Keep an explicit empty value: the tier parser distinguishes
+				// an absent key (feature off, old route) from a configured but
+				// unusable child (an explicit 400 on visual input).
+				entry.TierChildren[tier] = name
+			}
+		}
+		entry.TierClassifierModel = handlerutil.GetString(vm, "tierClassifierModel")
+		if timeout, ok := vm["tierClassifierTimeoutMs"].(float64); ok && timeout > 0 && timeout == float64(int64(timeout)) {
+			entry.TierClassifierTimeoutMs = int(timeout)
+		}
+		if maxChars, ok := vm["tierClassifierMaxChars"].(float64); ok && maxChars > 0 && maxChars == float64(int64(maxChars)) {
+			entry.TierClassifierMaxChars = int(maxChars)
+		}
+		entry.TierFallback = handlerutil.GetString(vm, "tierFallback")
+		if reasoning, ok := vm["tierReasoning"].(map[string]any); ok && len(reasoning) > 0 {
+			entry.TierReasoning = make(map[string]string, len(reasoning))
+			for tier, level := range reasoning {
+				text, ok := level.(string)
+				if !ok {
+					continue
+				}
+				entry.TierReasoning[tier] = text
+			}
+		}
 		s.ComboStrategies[k] = entry
 	}
 }

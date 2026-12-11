@@ -1,0 +1,16 @@
+### Added: opt-in tier-aware auto routing (`tier-auto`)
+
+A new per-combo strategy selects exactly one configured child combo from a task-complexity tier, then dispatches that child with its own strategy, weights, timeout and rotation pool. It is **custom to 9router-go and explicitly user-authorized**; upstream `decolua/9router` has no complexity-tier contract, so this is not upstream parity.
+
+- The tier decision is a closed allowlist (`low`, `medium`, `high`, `research`). Classifier text can never become a provider or model destination; only the operator's `tierChildren` map chooses a child.
+- One bounded classifier completion reads the latest user intent plus at most three preceding user turns. Tool output, assistant prose and system prompts are excluded, and the context is capped by `tierClassifierMaxChars`.
+- The classifier runs through the shared forwarding path (same connection selection, auth refresh, provider gate, proxy and executor), never a direct HTTP bypass. Its usage is recorded separately and its TPM is reserved independently against the caller's bucket (no second RPM/concurrency slot); the answer's reservation is untouched, so classifier spend survives a denied child or a terminal route error.
+- Post-classifier admission uses the quota/budget baseline captured at request admission plus local classifier spend, never a re-read of the async ledger. Hard budgets refuse at exact equality; unknown classifier cost under a hard dollar ceiling refuses rather than inventing a price; soft budgets still only warn.
+- Client cancellation is propagated. Classifier error, timeout or an out-of-vocabulary answer uses the named fallback tier (`medium` unless overridden). A configured tier with no child is a visible error, never a silent flattened pool.
+- The parent combo name stays on the context for usage audit; the child governs settings and rotation state. Capacity-adapter injection and cross-tier combo fallback are disabled once a tier is selected, and a tool continuation pins the child and serving model with a bounded TTL/size map.
+- The classifier parser accepts only exact allowlist text from assistant content (trim plus one quote pair). Prose, ambiguous answers, error envelopes and injected labels are rejected.
+- Wired at all three entry paths: Chat Completions, Messages and Responses, with Responses wire selection happening before the bridge is built.
+- Existing combos and the existing `smart` strategy are unchanged: `tier-auto` is opt-in per combo and nested-combo flattening still applies everywhere else.
+- Routing is observable through `X-9Router-Tier`, `X-9Router-Tier-Reason` and `X-9Router-Tier-Combo` response headers and one log line naming the combo, tier, child and reason. No prompt text or credentials are logged.
+
+Verification: table-driven unit tests and real-router HTTP integration tests with fake upstreams cover tier selection, research isolation, child rotation, named fallback, cancellation, bounded context, exact reply parsing, independent classifier TPM settlement, hard/soft budgets, and multi-model tool affinity. Authorization failures from the classifier remain terminal HTTP 403/503 rather than becoming medium fallback. No unit or integration test requires an external provider.
