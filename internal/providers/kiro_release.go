@@ -3,6 +3,7 @@ package providers
 import (
 	"context"
 	json "encoding/json/v2"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -59,9 +60,10 @@ func ParseKiroRelease(body string) KiroRelease {
 }
 
 var (
-	kiroReleaseMu   sync.RWMutex
-	kiroLastRelease KiroRelease
-	kiroLastSeenAt  time.Time
+	kiroReleaseClient = &http.Client{Timeout: 15 * time.Second}
+	kiroReleaseMu     sync.RWMutex
+	kiroLastRelease   KiroRelease
+	kiroLastSeenAt    time.Time
 )
 
 // LastKiroRelease returns the most recent Kiro release poll result and timestamp.
@@ -86,7 +88,7 @@ func FetchKiroRelease(ctx context.Context, client *http.Client) (KiroRelease, er
 
 func fetchKiroReleaseFrom(ctx context.Context, client *http.Client, url string) (KiroRelease, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = kiroReleaseClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -97,6 +99,9 @@ func fetchKiroReleaseFrom(ctx context.Context, client *http.Client, url string) 
 		return KiroRelease{}, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return KiroRelease{}, fmt.Errorf("fetch Kiro release: HTTP %d", resp.StatusCode)
+	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
 	if err != nil {

@@ -2,6 +2,8 @@ package dashboard
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"fmt"
 	"net/http"
@@ -9,7 +11,9 @@ import (
 	"sort"
 	"strings"
 
+	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/kiroidentity"
+	"9router/proxy/internal/resilience"
 )
 
 func fetchCodeBuddyIntlUsage(ctx context.Context, accessToken, apiKey string) usageResult {
@@ -195,7 +199,26 @@ func resetAtStr(s string) any {
 	return s
 }
 
+type kiroSurface struct {
+	name    string
+	method  string
+	url     string
+	headers map[string]string
+	body    []byte
+}
+
+type kiroSurfaceDo func(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error)
+
 func fetchKiroUsage(ctx context.Context, accessToken string, psd map[string]any) usageResult {
+	return fetchKiroUsageWith(ctx, accessToken, psd, usageDo)
+}
+
+func fetchKiroUsageWith(ctx context.Context, accessToken string, psd map[string]any, do kiroSurfaceDo) usageResult {
+	// A halted provider must not be probed: the latch exists because another
+	// account would be spent on the same upstream verdict.
+	if res, halted := kiroSuspensionResult(); halted {
+		return res
+	}
 	// Without a credential every attempt sends an empty bearer and comes back as
 	// an auth rejection, which reads as "your token expired" when the real
 	// problem is that the connection was saved without one.
@@ -213,23 +236,11 @@ func fetchKiroUsage(ctx context.Context, accessToken string, psd map[string]any)
 	case "external_idp":
 		extra["TokenType"] = "EXTERNAL_IDP"
 	}
-	var profileARN string
-	if authMethod == "api_key" {
-		profileARN, _ = psd["profileArn"].(string)
-	} else {
-		profileARN, _ = psd["profileArn"].(string)
-		if profileARN == "" {
-			profileARN = resolveKiroDefaultProfileARN(authMethod)
-		}
+	profileARN, _ := psd["profileArn"].(string)
+	if authMethod != "api_key" && profileARN == "" {
+		profileARN = resolveKiroDefaultProfileARN(authMethod)
 	}
 	params := url.Values{"isEmailRequired": {"true"}, "origin": {"AI_EDITOR"}, "resourceType": {"AGENTIC_REQUEST"}}
-	type attempt struct {
-		name    string
-		method  string
-		url     string
-		headers map[string]string
-		body    []byte
-	}
 	postBody := map[string]any{"origin": "AI_EDITOR", "resourceType": "AGENTIC_REQUEST"}
 	if profileARN != "" {
 		postBody["profileArn"] = profileARN
@@ -247,45 +258,48 @@ func fetchKiroUsage(ctx context.Context, accessToken string, psd map[string]any)
 		"User-Agent":       kiroUA,
 		"x-amz-user-agent": kiroAmzUA,
 	}
-	cwGetHeaders := map[string]string{}
-	for k, v := range base {
-		cwGetHeaders[k] = v
-	}
-	for k, v := range extra {
-		cwGetHeaders[k] = v
-	}
-	cwPostHeaders := map[string]string{}
-	for k, v := range base {
-		cwPostHeaders[k] = v
-	}
+	cwGetHeaders := withKiroHeaders(base, extra)
+	cwPostHeaders := withKiroHeaders(base, extra)
 	cwPostHeaders["Content-Type"] = "application/x-amz-json-1.0"
 	cwPostHeaders["x-amz-target"] = "AmazonCodeWhispererService.GetUsageLimits"
-	for k, v := range extra {
-		cwPostHeaders[k] = v
-	}
-	qGetHeaders := map[string]string{}
-	for k, v := range base {
-		qGetHeaders[k] = v
-	}
-	for k, v := range extra {
-		qGetHeaders[k] = v
-	}
-	attempts := []attempt{
+	qGetHeaders := withKiroHeaders(base, extra)
+	attempts := []kiroSurface{
 		{"codewhisperer-get", http.MethodGet, kiroCwHost + kiroLimitsPath + "?" + params.Encode(), cwGetHeaders, nil},
 		{"codewhisperer-post", http.MethodPost, kiroCwHost, cwPostHeaders, postBytes},
 		{"q-get", http.MethodGet, kiroQHost + kiroLimitsPath + "?" + qParams.Encode(), qGetHeaders, nil},
 	}
+	return kiroWalkSurfaces(ctx, attempts, kiroAccountKey(accessToken), authMethod, do)
+}
+
+func withKiroHeaders(base, extra map[string]string) map[string]string {
+	out := make(map[string]string, len(base)+len(extra))
+	for k, v := range base {
+		out[k] = v
+	}
+	for k, v := range extra {
+		out[k] = v
+	}
+	return out
+}
+
+func kiroWalkSurfaces(ctx context.Context, attempts []kiroSurface, accountKey, authMethod string, do kiroSurfaceDo) usageResult {
 	sawAuthError := false
 	var lastErr string
 	for _, a := range attempts {
-		status, _, out, err := usageDo(ctx, a.method, a.url, a.headers, a.body)
+		status, _, out, err := do(ctx, a.method, a.url, a.headers, a.body)
 		if err != nil {
 			lastErr = a.name + ":" + err.Error()
 			continue
 		}
 		if status < 200 || status >= 300 {
 			t := strings.TrimSpace(string(out))
-			if status == 401 || status == 403 {
+			// A suspension is terminal: the other surfaces reach the same
+			// upstream account, so walking them only triples the refusals.
+			if status == http.StatusForbidden && providers.LooksLikeAccountSuspension(status, t) {
+				resilience.RecordAccountSuspension("kiro", accountKey, status, t)
+				return kiroSuspensionOrRefusalResult()
+			}
+			if status == http.StatusUnauthorized || status == http.StatusForbidden {
 				sawAuthError = true
 			}
 			lastErr = fmt.Sprintf("%s:%d", a.name, status)
@@ -315,6 +329,38 @@ func fetchKiroUsage(ctx context.Context, accessToken string, psd map[string]any)
 		return usageResult{message: fmt.Sprintf("Unable to fetch Kiro usage right now. (%s)", lastErr), quotas: map[string]any{}}
 	}
 	return usageResult{message: "Unable to fetch Kiro usage right now.", quotas: map[string]any{}}
+}
+
+func kiroSuspensionOrRefusalResult() usageResult {
+	if res, halted := kiroSuspensionResult(); halted {
+		return res
+	}
+	return usageResult{
+		message: "Kiro quota API reported a suspended account. No further endpoints were tried; the remaining accounts are not being spent.",
+		quotas:  map[string]any{},
+	}
+}
+
+func kiroSuspensionResult() (usageResult, bool) {
+	rec, halted := resilience.SuspensionFor("kiro")
+	if !halted {
+		return usageResult{}, false
+	}
+	return usageResult{
+		message: fmt.Sprintf(
+			"Kiro is halted: upstream suspended account(s) %v (%q). No quota request was sent; clear the halt after appealing.",
+			rec.Accounts, rec.Reason),
+		quotas: map[string]any{},
+	}, true
+}
+
+// kiroAccountKey is the stable, non-secret identity of a Kiro account for the
+// suspension latch. It mirrors resilienceAccountKey in internal/handlers/chat:
+// the credential is hashed, never stored or shown, and repeated refusals from
+// one account do not advance the latch's distinct-account count.
+func kiroAccountKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "key:" + hex.EncodeToString(sum[:8])
 }
 
 // kiroUsageToken mirrors resolveProviderAuthToken in internal/handlers/chat, which
