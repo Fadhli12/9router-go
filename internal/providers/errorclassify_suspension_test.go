@@ -46,6 +46,16 @@ func TestLooksLikeAccountSuspension_Verdicts(t *testing.T) {
 			status: http.StatusForbidden,
 			text:   "ACCOUNT SUSPENDED",
 		},
+		{
+			name:   "kiro temporarily_suspended verdict",
+			status: http.StatusForbidden,
+			text:   "Your User ID is temporarily suspended. We detected unusual user activity and locked it as a security precaution. To restore access, please contact our support team to verify your identity: https://support.aws.amazon.com/#/contacts/kiro kiro:temporarily_suspended",
+		},
+		{
+			name:   "kiro user id temporarily is suspended verdict",
+			status: http.StatusForbidden,
+			text:   `{"message":"Your User ID (44f85488-f0a1-7020-2d82-5d2deebc757d) temporarily is suspended. We've locked your account as a security precaution. To restore access, please contact our support team to verify your identity: https://app.kiro.dev/account/usage?support_form","reason":null}`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -115,6 +125,21 @@ func TestLooksLikeAccountSuspension_NotAVerdict(t *testing.T) {
 			name:   "permission denied without a verdict",
 			status: http.StatusForbidden,
 			text:   `{"error":{"code":403,"message":"Permission denied on resource project.","status":"PERMISSION_DENIED"}}`,
+		},
+		{
+			name:   "temporary maintenance is not an account suspension",
+			status: http.StatusForbidden,
+			text:   "Service temporarily suspended for maintenance. Please retry.",
+		},
+		{
+			name:   "a temporarily suspended credential is not a suspended account",
+			status: http.StatusForbidden,
+			text:   "Your API key is temporarily suspended while we rotate credentials.",
+		},
+		{
+			name:   "negated kiro user id suspension",
+			status: http.StatusForbidden,
+			text:   "Your User ID is not temporarily suspended.",
 		},
 		{
 			name:   "model not found",

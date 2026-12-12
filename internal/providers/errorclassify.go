@@ -198,6 +198,18 @@ var accountSuspensionPatterns = []string{
 	"suspended for this account",
 	"banned in this account",
 	"terminated in this account",
+	// Observed on Kiro / AWS CodeWhisperer suspensions:
+	//   "Your User ID is temporarily suspended. We detected unusual user
+	//    activity and locked it as a security precaution... kiro:temporarily_suspended"
+	//   "Your User ID (...) temporarily is suspended. We've locked your account
+	//    as a security precaution..."
+	// Kept to the account-scoped wording rather than a bare "temporarily
+	// suspended": maintenance notices use that phrase too, and a false positive
+	// halts every account in the pool.
+	"user id is temporarily suspended",
+	"temporarily is suspended",
+	"temporarily_suspended",
+	"locked your account as a security precaution",
 }
 
 // suspensionNegationPatterns are the phrasings that mention a suspension in
