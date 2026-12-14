@@ -2,7 +2,7 @@ package chat
 
 import (
 	"context"
-
+	"math"
 	"time"
 
 	"9router/proxy/internal/db"
@@ -44,90 +44,95 @@ func comboBudgetKey(comboName string) string {
 	return comboName
 }
 
-// comboBudgetExhausted reports whether the combo has already spent its call
-// ceiling inside the current window, and prunes expired windows as a side
-// effect of the same lock.
-func (h *ChatHandler) comboBudgetExhausted(comboName string) bool {
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
-		return false
-	}
-	cfg, ok := settings.ComboStrategies[comboName]
-	if !ok || cfg.BudgetCalls <= 0 {
-		return false
-	}
-	key := comboBudgetKey(comboName)
-	window := time.Duration(budgetWindow(cfg)) * time.Millisecond
-	now := time.Now()
-
-	h.comboBudgetMu.Lock()
-	defer h.comboBudgetMu.Unlock()
+// comboBudgetEntryLocked returns comboName's live counter, starting a fresh
+// window when none exists or the previous one elapsed. Caller holds
+// comboBudgetMu.
+func (h *ChatHandler) comboBudgetEntryLocked(comboName string, windowMs int, now time.Time) *comboBudgetCounter {
 	if h.comboBudget == nil {
 		h.comboBudget = make(map[string]*comboBudgetCounter)
 	}
-	entry, ok := h.comboBudget[key]
-	if !ok || now.Sub(entry.WindowStart) >= window {
-		// A fresh (or recycled) window always admits the combo: the counter
-		// counts what was spent inside this window, and nothing was spent in
-		// one that just started.
-		h.comboBudget[key] = &comboBudgetCounter{WindowStart: now, WindowMs: budgetWindow(cfg)}
-		return false
-	}
-	return entry.Count >= cfg.BudgetCalls
-}
-
-// recordComboBudgetCall charges one request against the combo's window.
-//
-// Called after the combo is admitted, so the count reflects dispatched
-// requests rather than offered ones. A request that every member refused
-// still consumed the operator's budget intent, so it is charged here too —
-// the caller records on the path that already knows a dispatch happened.
-func (h *ChatHandler) recordComboBudgetCall(comboName string) {
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
-		return
-	}
-	cfg, ok := settings.ComboStrategies[comboName]
-	if !ok || cfg.BudgetCalls <= 0 {
-		return
-	}
 	key := comboBudgetKey(comboName)
-	window := time.Duration(budgetWindow(cfg)) * time.Millisecond
-	now := time.Now()
-
-	h.comboBudgetMu.Lock()
-	defer h.comboBudgetMu.Unlock()
-	if h.comboBudget == nil {
-		h.comboBudget = make(map[string]*comboBudgetCounter)
-	}
 	entry, ok := h.comboBudget[key]
-	if !ok || now.Sub(entry.WindowStart) >= window {
-		entry = &comboBudgetCounter{WindowStart: now, WindowMs: budgetWindow(cfg)}
+	if !ok || now.Sub(entry.WindowStart) >= time.Duration(windowMs)*time.Millisecond {
+		entry = &comboBudgetCounter{WindowStart: now, WindowMs: windowMs}
 		h.comboBudget[key] = entry
 	}
-	entry.Count++
-	// Prune other combos' expired windows so a long-lived gateway with many
-	// capped combos does not accumulate one dead entry per window per combo.
-	//
-	// Each entry is expired against the window *it* was created under, not this
-	// combo's. Comparing against this combo's window deleted a neighbour's live
-	// counter whenever this combo's window was the shorter of the two: a
-	// per-hour budget behind a per-minute capped combo lost its whole spend
-	// every time the short combo recorded, so the operator's cap quietly
-	// reopened. An entry that never recorded a window (zero) is judged by this
-	// combo's, which is what it would have been created with.
+	return entry
+}
+
+// chargeComboBudgetLocked counts one offered request against entry, saturating
+// at MaxInt. The counter answers "at or above the ceiling", so saturation keeps
+// that answer true forever instead of overflowing into a negative count that
+// would re-open the cap. Caller holds comboBudgetMu.
+func chargeComboBudgetLocked(entry *comboBudgetCounter) {
+	if entry.Count < math.MaxInt {
+		entry.Count++
+	}
+}
+
+// pruneComboBudgetLocked drops expired neighbours. Each entry expires against
+// the window it was created under, not the recording combo's: comparing against
+// the current combo deleted a neighbour's live counter whenever this window was
+// shorter, which quietly reopened the operator's cap. Caller holds
+// comboBudgetMu.
+func (h *ChatHandler) pruneComboBudgetLocked(recording string, fallbackWindowMs int, now time.Time) {
+	key := comboBudgetKey(recording)
 	for k, v := range h.comboBudget {
 		if k == key {
 			continue
 		}
 		w := v.WindowMs
 		if w <= 0 {
-			w = budgetWindow(cfg)
+			w = fallbackWindowMs
 		}
 		if now.Sub(v.WindowStart) >= time.Duration(w)*time.Millisecond {
 			delete(h.comboBudget, k)
 		}
 	}
+}
+
+// admitComboBudget atomically checks and charges one dispatch against
+// comboName's call budget, reading the configuration once.
+//
+// The window init, the ceiling check, the increment and the prune all happen
+// under one comboBudgetMu hold. The old split (comboBudgetExhausted followed by
+// recordComboBudgetCall, two separate locks) let every concurrent request
+// observe a free slot before any of them charged it, so N requests slipped past
+// a ceiling of 1. A refused call is charged too, so retrying a withheld combo
+// cannot beat the cap.
+func (h *ChatHandler) admitComboBudget(comboName string) bool {
+	if h == nil || h.Repo == nil {
+		return true
+	}
+	settings, err := h.Repo.GetSettings()
+	if err != nil || settings == nil {
+		return true
+	}
+	cfg, ok := settings.ComboStrategies[comboName]
+	if !ok || cfg.BudgetCalls <= 0 {
+		return true
+	}
+	return h.admitComboBudgetConfig(comboName, cfg)
+}
+
+// admitComboBudgetConfig is admitComboBudget's atomic core once the operator's
+// configuration is in hand. Splitting it keeps the concurrency contract
+// testable without a live settings row, and keeps the row read to exactly one
+// per admission.
+func (h *ChatHandler) admitComboBudgetConfig(comboName string, cfg db.ComboStrategy) bool {
+	if cfg.BudgetCalls <= 0 {
+		return true
+	}
+	windowMs := budgetWindow(cfg)
+	now := time.Now()
+
+	h.comboBudgetMu.Lock()
+	defer h.comboBudgetMu.Unlock()
+	entry := h.comboBudgetEntryLocked(comboName, windowMs, now)
+	admitted := entry.Count < cfg.BudgetCalls
+	chargeComboBudgetLocked(entry)
+	h.pruneComboBudgetLocked(comboName, windowMs, now)
+	return admitted
 }
 
 // comboBudgetCounter is one combo's spend inside one window.

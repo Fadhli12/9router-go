@@ -3,7 +3,10 @@ package chat
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -25,6 +28,17 @@ func budgetComboDB(t *testing.T, budgetJSON string) *db.Repo {
 	return repo
 }
 
+// comboBudgetCount reads one stored counter under the admission lock.
+func comboBudgetCount(h *ChatHandler, combo string) int {
+	h.comboBudgetMu.Lock()
+	defer h.comboBudgetMu.Unlock()
+	entry := h.comboBudget[comboBudgetKey(combo)]
+	if entry == nil {
+		return 0
+	}
+	return entry.Count
+}
+
 // TestComboBudgetGateAdmitsUntilCeiling pins the admission boundary: a combo
 // with BudgetCalls=3 is admitted for three requests and withheld on the
 // fourth, and the withheld request is still charged so the combo stays capped
@@ -34,18 +48,14 @@ func TestComboBudgetGateAdmitsUntilCeiling(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 
 	for i := 1; i <= 3; i++ {
-		if h.comboBudgetExhausted("cheap") {
+		if !h.admitComboDispatch("cheap") {
 			t.Fatalf("request %d must be admitted: ceiling is 3", i)
 		}
-		h.recordComboBudgetCall("cheap")
 	}
-	if !h.comboBudgetExhausted("cheap") {
+	if h.admitComboDispatch("cheap") {
 		t.Fatal("request 4 must be withheld: ceiling of 3 reached")
 	}
-	// A withheld request charges the combo too, so the gate cannot be beaten
-	// by issuing refused requests.
-	h.recordComboBudgetCall("cheap")
-	if !h.comboBudgetExhausted("cheap") {
+	if h.admitComboDispatch("cheap") {
 		t.Fatal("combo must stay withheld after a refused request is charged")
 	}
 }
@@ -56,10 +66,9 @@ func TestComboBudgetZeroMeansUnlimited(t *testing.T) {
 	repo := budgetComboDB(t, `"plain":{"stickyLimit":2}`)
 	h := &ChatHandler{Repo: repo}
 	for range 50 {
-		if h.comboBudgetExhausted("plain") {
+		if !h.admitComboDispatch("plain") {
 			t.Fatal("unbounded combo must never gate")
 		}
-		h.recordComboBudgetCall("plain")
 	}
 }
 
@@ -70,7 +79,7 @@ func TestComboBudgetUnknownComboDoesNotGate(t *testing.T) {
 	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1}`)
 	h := &ChatHandler{Repo: repo}
 	for range 5 {
-		if h.comboBudgetExhausted("never-configured") {
+		if !h.admitComboDispatch("never-configured") {
 			t.Fatal("unconfigured combo must never gate")
 		}
 	}
@@ -81,12 +90,13 @@ func TestComboBudgetUnknownComboDoesNotGate(t *testing.T) {
 func TestComboBudgetPerComboIsolation(t *testing.T) {
 	repo := budgetComboDB(t, `"a":{"budgetCalls":2},"b":{"budgetCalls":2}`)
 	h := &ChatHandler{Repo: repo}
-	h.recordComboBudgetCall("a")
-	h.recordComboBudgetCall("a")
-	if !h.comboBudgetExhausted("a") {
+	if !h.admitComboDispatch("a") || !h.admitComboDispatch("a") {
+		t.Fatal("setup: combo a must admit its first two calls")
+	}
+	if h.admitComboDispatch("a") {
 		t.Fatal("combo a must be capped")
 	}
-	if h.comboBudgetExhausted("b") {
+	if !h.admitComboDispatch("b") {
 		t.Fatal("combo b must not inherit combo a's spend")
 	}
 }
@@ -106,10 +116,11 @@ func TestComboBudgetPruneUsesEachEntryOwnWindow(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 
 	// slow spends its whole ceiling inside its own window.
-	h.recordComboBudgetCall("slow")
-	h.recordComboBudgetCall("slow")
-	if !h.comboBudgetExhausted("slow") {
-		t.Fatal("setup: slow must be at its ceiling after 2 calls")
+	if !h.admitComboDispatch("slow") || !h.admitComboDispatch("slow") {
+		t.Fatal("setup: slow must admit its first two calls")
+	}
+	if got := comboBudgetCount(h, "slow"); got < 2 {
+		t.Fatalf("setup: slow count = %d, want 2", got)
 	}
 
 	// Age slow's entry by 10s: expired inside fast's 5s window, still live
@@ -117,19 +128,16 @@ func TestComboBudgetPruneUsesEachEntryOwnWindow(t *testing.T) {
 	h.comboBudgetMu.Lock()
 	h.comboBudget["slow"].WindowStart = h.comboBudget["slow"].WindowStart.Add(-10 * time.Second)
 	h.comboBudgetMu.Unlock()
-	if !h.comboBudgetExhausted("slow") {
-		t.Fatal("setup: slow must still be capped 10s into its hour")
-	}
 
 	// fast records once, which runs the prune pass.
-	h.recordComboBudgetCall("fast")
+	if !h.admitComboDispatch("fast") {
+		t.Fatal("setup: fast must admit its first call")
+	}
 
-	if !h.comboBudgetExhausted("slow") {
-		t.Fatal("slow must keep its spend: it is 10s into its own hour, not expired")
+	if got := comboBudgetCount(h, "slow"); got < 2 {
+		t.Fatalf("slow count = %d after fast's prune, want its spend kept: it is 10s into its own hour", got)
 	}
 }
-
-// TestComboBudgetPruneStillCollectsExpiredEntries pins that the prune still
 
 // TestComboBudgetPruneStillCollectsExpiredEntries is the negative control for
 // the fix above: the prune still does its job, so carrying each entry's own
@@ -143,26 +151,31 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 	// long spends its own ceiling, so the assertion is about the prune
 	// preserving an already-capped neighbour rather than about counting.
-	h.recordComboBudgetCall("long")
-	h.recordComboBudgetCall("long")
-	if !h.comboBudgetExhausted("long") {
-		t.Fatal("setup: long must be at its ceiling before the prune runs")
+	if !h.admitComboDispatch("long") || !h.admitComboDispatch("long") {
+		t.Fatal("setup: long must admit its first two calls")
 	}
-	h.recordComboBudgetCall("short")
+	if !h.admitComboDispatch("short") {
+		t.Fatal("setup: short must admit its first call")
+	}
 	h.comboBudgetMu.Lock()
 	// short is expired in its own 1ms window; long is fresh in its hour.
 	h.comboBudget["short"].WindowStart = h.comboBudget["short"].WindowStart.Add(-2 * time.Second)
 	h.comboBudgetMu.Unlock()
-	// long records again, which runs the prune pass over the other entries.
-	h.recordComboBudgetCall("long")
+	// long records again (refused at its ceiling), which runs the prune pass
+	// over the other entries.
+	_ = h.admitComboDispatch("long")
 	h.comboBudgetMu.Lock()
 	_, shortAlive := h.comboBudget["short"]
+	longCount := 0
+	if entry := h.comboBudget["long"]; entry != nil {
+		longCount = entry.Count
+	}
 	h.comboBudgetMu.Unlock()
 	if shortAlive {
 		t.Fatal("short must be pruned: it is past its own window")
 	}
-	if !h.comboBudgetExhausted("long") {
-		t.Fatal("long must keep its spend across the prune that removed short")
+	if longCount < 2 {
+		t.Fatalf("long count = %d, want its spend kept across the prune that removed short", longCount)
 	}
 }
 
@@ -172,23 +185,24 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 func TestComboBudgetWindowRecycles(t *testing.T) {
 	// The window is wide (an hour, the default) rather than 1 ms: a 1 ms window
 	// made the first assertion a wall-clock race — under -race on a loaded CI
-	// runner more than a millisecond easily passes between the record call and
-	// the exhausted check, the window recycles, and the test fails as
-	// "combo must be capped immediately". The recycle half of the contract is
-	// driven deterministically by backdating WindowStart, the same way
-	// TestComboBudgetPruneExpiredWindows does it.
+	// runner more than a millisecond easily passes between the admit and the
+	// second check, the window recycles, and the test fails as "combo must be
+	// capped immediately". The recycle half of the contract is driven
+	// deterministically by backdating WindowStart.
 	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1,"budgetWindowMs":3600000}`)
 	h := &ChatHandler{Repo: repo}
-	h.recordComboBudgetCall("cheap")
-	if !h.comboBudgetExhausted("cheap") {
+	if !h.admitComboDispatch("cheap") {
+		t.Fatal("setup: the first call must be admitted")
+	}
+	if h.admitComboDispatch("cheap") {
 		t.Fatal("combo must be capped immediately after the ceiling")
 	}
-	// The window elapses: the same backdating the prune test uses, so the
-	// recycle is observed without waiting for (or racing) a real timeout.
+	// The window elapses: backdate the entry so the recycle is observed
+	// without waiting for (or racing) a real timeout.
 	h.comboBudgetMu.Lock()
 	h.comboBudget["cheap"].WindowStart = h.comboBudget["cheap"].WindowStart.Add(-2 * time.Hour)
 	h.comboBudgetMu.Unlock()
-	if h.comboBudgetExhausted("cheap") {
+	if !h.admitComboDispatch("cheap") {
 		t.Fatal("expired window must admit the combo again")
 	}
 }
@@ -291,5 +305,56 @@ func TestSingleModelFromComboFallsBackToComboInfo(t *testing.T) {
 	}
 	if got.ComboModels != nil {
 		t.Errorf("ComboModels must be cleared, got %v", got.ComboModels)
+	}
+}
+
+// TestChargeComboBudgetSaturates pins the overflow guard: a counter at MaxInt
+// stays there. Wrapping negative would put it below the ceiling and re-open the
+// operator's cap, which is the one thing a budget must never do.
+func TestChargeComboBudgetSaturates(t *testing.T) {
+	entry := &comboBudgetCounter{Count: math.MaxInt}
+	chargeComboBudgetLocked(entry)
+	if entry.Count != math.MaxInt {
+		t.Fatalf("count = %d, want the saturated MaxInt", entry.Count)
+	}
+}
+
+// TestAdmitComboBudgetConfigIsAtomic pins the admission under concurrency: a
+// ceiling of one admits exactly one of N simultaneous requests. The old gate
+// checked and charged under two separate locks, so every goroutine could see
+// the free slot before any of them spent it and all N dispatched.
+//
+// The barrier makes the interleaving deterministic in intent: all goroutines
+// wait for the same release, so the race is exercised on every run (and the
+// race detector sees the shared counter access).
+func TestAdmitComboBudgetConfigIsAtomic(t *testing.T) {
+	h := &ChatHandler{}
+	cfg := db.ComboStrategy{BudgetCalls: 1}
+
+	const n = 32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var admitted atomic.Int32
+	for range n {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if h.admitComboBudgetConfig("cheap", cfg) {
+				admitted.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if got := admitted.Load(); got != 1 {
+		t.Fatalf("admitted = %d of %d concurrent requests, want exactly 1 at a ceiling of 1", got, n)
+	}
+	h.comboBudgetMu.Lock()
+	count := h.comboBudget[comboBudgetKey("cheap")].Count
+	h.comboBudgetMu.Unlock()
+	if count < cfg.BudgetCalls {
+		t.Fatalf("counter = %d after the burst, want the ceiling reached", count)
 	}
 }

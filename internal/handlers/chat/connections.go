@@ -167,6 +167,9 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 					Name:     &publicName,
 					IsActive: 1,
 				}
+				if !h.tierAdaptiveConnectionSafe(ctx, provider, model, conn.ID, connData) {
+					return nil, nil, fmt.Errorf("%w: provider %s model %s", errTierAdaptiveNoSafeConnection, provider, model)
+				}
 				return conn, connData, nil
 			}
 			return nil, nil, fmt.Errorf("no active connections for provider: %s", provider)
@@ -221,6 +224,17 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 				"provider", provider, "model", model, "axis", refusal.Axis)
 			return nil, nil, h.providerLimitError(ctx, provider, refusal)
 		}
+
+		// A switched adaptive continuation restricts its own destination pool
+		// before affinity, pool caps or rotation can pick an account: only a
+		// connection that proves the turn's wire (and, for a canonical replay,
+		// the exact approved pair) may be dialled. An empty safe pool is
+		// terminal; it never falls back to an unproven account or another tier.
+		restricted, restrictErr := h.restrictTierAdaptiveConnections(ctx, provider, model, connections)
+		if restrictErr != nil {
+			return nil, nil, restrictErr
+		}
+		connections = restricted
 
 		// The exposure cap runs after the model filters and before the rotation
 		// strategy: a standby must never enter the rotation at all, and the
@@ -438,6 +452,14 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 	// connection, so a stored connection carrying its own key went out
 	// directly — the assignment the dashboard shows was never dialled.
 	h.applyProviderProxyPool(ctx, &connData, provider, excludePools...)
+
+	// The pool filter ran before rotation, but a pinned, no-auth or
+	// affinity-bound connection can still arrive here directly. Re-prove the
+	// concrete attempt against the merged effective config: the filter is
+	// fail-closed and never authorizes a connection it did not see.
+	if !h.tierAdaptiveConnectionSafe(ctx, provider, model, conn.ID, &connData) {
+		return nil, nil, fmt.Errorf("%w: provider %s model %s connection %s", errTierAdaptiveNoSafeConnection, provider, model, conn.ID)
+	}
 
 	return conn, &connData, nil
 }

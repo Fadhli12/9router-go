@@ -1,6 +1,8 @@
 package db
 
 import (
+	"strings"
+
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/thinking"
@@ -93,6 +95,77 @@ func applyComboStrategies(s *SettingsData, raw map[string]any) {
 		}
 		if cw, ok := vm["contextWindow"].(float64); ok && cw > 0 && cw == float64(int64(cw)) {
 			entry.ContextWindow = int(cw)
+		}
+		if children, ok := vm["tierChildren"].(map[string]any); ok && len(children) > 0 {
+			entry.TierChildren = make(map[string]string, len(children))
+			for tier, child := range children {
+				name, ok := child.(string)
+				if !ok {
+					continue
+				}
+				// Keep an explicit empty value: the tier parser distinguishes
+				// an absent key (feature off, old route) from a configured but
+				// unusable child (an explicit 400 on visual input).
+				entry.TierChildren[tier] = name
+			}
+		}
+		entry.TierClassifierModel = handlerutil.GetString(vm, "tierClassifierModel")
+		if timeout, ok := vm["tierClassifierTimeoutMs"].(float64); ok && timeout > 0 && timeout == float64(int64(timeout)) {
+			entry.TierClassifierTimeoutMs = int(timeout)
+		}
+		if maxChars, ok := vm["tierClassifierMaxChars"].(float64); ok && maxChars > 0 && maxChars == float64(int64(maxChars)) {
+			entry.TierClassifierMaxChars = int(maxChars)
+		}
+		entry.TierFallback = handlerutil.GetString(vm, "tierFallback")
+		entry.TierContinuationPolicy = handlerutil.GetString(vm, "tierContinuationPolicy")
+		// The selective fallback is a parent-only opt-in; the tier parser
+		// normalizes it and treats an unknown value as the strict default.
+		entry.TierSelectiveFallback = handlerutil.GetString(vm, "tierSelectiveFallback")
+		entry.TierPlaintextReasoningReplay = handlerutil.GetString(vm, "tierPlaintextReasoningReplay")
+		if ids, ok := vm["tierPlaintextReasoningConnections"].([]any); ok && len(ids) > 0 {
+			entry.TierPlaintextReasoningConnections = make([]string, 0, len(ids))
+			for _, item := range ids {
+				id, ok := item.(string)
+				if !ok {
+					continue
+				}
+				if id = strings.TrimSpace(id); id != "" {
+					entry.TierPlaintextReasoningConnections = append(entry.TierPlaintextReasoningConnections, id)
+				}
+			}
+		}
+		if pairs, ok := vm["tierPlaintextReasoningModels"].(map[string]any); ok && len(pairs) > 0 {
+			entry.TierPlaintextReasoningModels = make(map[string][]string, len(pairs))
+			for connID, rawList := range pairs {
+				connID = strings.TrimSpace(connID)
+				list, ok := rawList.([]any)
+				if connID == "" || !ok {
+					continue
+				}
+				models := make([]string, 0, len(list))
+				for _, item := range list {
+					model, ok := item.(string)
+					if !ok {
+						continue
+					}
+					if model = strings.TrimSpace(model); model != "" {
+						models = append(models, model)
+					}
+				}
+				if len(models) > 0 {
+					entry.TierPlaintextReasoningModels[connID] = models
+				}
+			}
+		}
+		if reasoning, ok := vm["tierReasoning"].(map[string]any); ok && len(reasoning) > 0 {
+			entry.TierReasoning = make(map[string]string, len(reasoning))
+			for tier, level := range reasoning {
+				text, ok := level.(string)
+				if !ok {
+					continue
+				}
+				entry.TierReasoning[tier] = text
+			}
 		}
 		s.ComboStrategies[k] = entry
 	}

@@ -10,11 +10,15 @@
 package promptcache
 
 import (
+	"bytes"
 	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json/jsontext"
-	json "encoding/json/v2"
+	"errors"
+	"io"
+	"slices"
 	"sync"
 	"time"
 )
@@ -139,68 +143,175 @@ func (c *Cache) maxEntryBytesLocked() int64 {
 	return c.maxEntryBytes
 }
 
+// hashVersion is mixed into every digest. Bump it whenever the fields that
+// participate change: entries live in memory under a TTL, so a bump invalidates
+// old keys by construction instead of replaying an answer keyed under the
+// previous rules.
+const hashVersion = "promptcache/v3"
+
+// Section tags keep the model, the body members and the provider-routing steer
+// in separate domains. Without them, a body member named "steer" and the
+// external steer argument could serialize to the same bytes.
+const (
+	hashModelSection = "model"
+	hashBodySection  = "body"
+	hashSteerSection = "steer"
+)
+
+// nonSemanticBodyFields are top-level request members that cannot change the
+// model's answer. Hashing one would only split the cache across requests that
+// deserve the same entry.
+//
+// This list is deliberately short. A member is excluded only when its
+// irrelevance is structural, not merely true of today's providers: user and
+// metadata used to be here, but a provider may read them for personalization,
+// routing or tenant policy, and a wrong hit replays another caller's answer.
+// Conservative inclusion costs a cache miss; a bad exclusion costs
+// correctness.
+var nonSemanticBodyFields = map[string]struct{}{
+	// The model is already hashed once, as HashRequest's own argument; the
+	// body copy can disagree with the resolved spelling without changing the
+	// answer identity.
+	"model": {},
+	// stream selects the transport, and this exact layer only serves
+	// non-streaming requests.
+	"stream":         {},
+	"stream_options": {},
+	// Credentials a client may put in the body: they never decide the answer,
+	// so there is no reason to fold a secret into the digest.
+	"api_key":       {},
+	"apiKey":        {},
+	"api-key":       {},
+	"authorization": {},
+}
+
+// topLevelFields decodes body's top-level object into its raw member values.
+//
+// Values stay as RAW JSON bytes so a member is hashed exactly as the client
+// sent it. Re-encoding through map[string]any was the obvious approach and was
+// wrong: Go randomises map iteration, and json/v2 does not sort object keys, so
+// the SAME input produced two different byte streams about 15% of the time and
+// the cache silently never hit. The map here only collects members; HashRequest
+// sorts the names before hashing, so iteration order never reaches the digest.
+func topLevelFields(body []byte) (map[string]jsontext.Value, bool) {
+	dec := jsontext.NewDecoder(bytes.NewReader(body))
+	tok, err := dec.ReadToken()
+	if err != nil || tok.Kind() != '{' {
+		return nil, false
+	}
+	fields := make(map[string]jsontext.Value)
+	closed := false
+	for dec.PeekKind() != 0 {
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return nil, false
+		}
+		if tok.Kind() == '}' {
+			closed = true
+			break
+		}
+		if tok.Kind() != '"' {
+			return nil, false
+		}
+		name := tok.String()
+		value, err := dec.ReadValue()
+		if err != nil {
+			return nil, false
+		}
+		// The decoder owns ReadValue's buffer and reuses it on the next call,
+		// so each value must be copied out before the loop continues.
+		fields[name] = append(jsontext.Value(nil), value...)
+	}
+	if !closed {
+		return nil, false
+	}
+	// ReadToken, not PeekKind: PeekKind reports 0 both at EOF and on a decode
+	// error, so a malformed trailer would look like a clean end. Only io.EOF
+	// proves the object was the whole body.
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return nil, false
+	}
+	return fields, true
+}
+
 // HashRequest calculates a deterministic SHA-256 hash for the given request
 // payload.
 //
-// Only the fields that change the model's answer take part, so two requests
-// that differ in an ignored field still share a cache entry.
+// Every top-level member that can change the model's answer takes part, except
+// nonSemanticBodyFields. The set is a deny-list on purpose: a field added by a
+// provider tomorrow is hashed by default, which costs a cache miss at worst,
+// while an allow-list would silently let it collide onto an unrelated answer.
 //
-// Each field is hashed from its RAW JSON bytes rather than being decoded into a
-// map and re-encoded. Re-encoding was the obvious approach and was wrong: Go
-// randomises map iteration, and json/v2 does not sort object keys, so
-// []map[string]any produced two different byte streams — and therefore two
-// different hashes — for the SAME input about 15% of the time. The cache then
-// missed on requests that should have hit, silently defeating the feature. Raw
-// bytes preserve the client's key order, which is stable for a given client.
+// Each member is hashed from its RAW JSON bytes, with members visited in sorted
+// name order. Raw bytes keep nested key order exactly as the client wrote it;
+// sorting the top level makes the digest independent of Go's map iteration and
+// of how the client ordered its top-level members.
+//
+// Every value is length-prefixed and every section carries a tag. A plain
+// separator-joined stream was ambiguous: a body member named "steer" with
+// value S serialized exactly like the external steer argument S, so
+// {"steer":S} with no steer collided with a steer-less body plus steer S.
 func HashRequest(model string, body, steer []byte) (string, bool) {
-	var raw struct {
-		Messages    jsontext.Value `json:"messages"`
-		System      jsontext.Value `json:"system"`
-		Tools       jsontext.Value `json:"tools"`
-		Temperature jsontext.Value `json:"temperature"`
-		TopP        jsontext.Value `json:"top_p"`
-		MaxTokens   jsontext.Value `json:"max_tokens"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	fields, ok := topLevelFields(body)
+	if !ok {
 		return "", false
 	}
 	// A request with no messages cannot be meaningfully cached, and hashing an
 	// empty payload would let every malformed body collide onto one entry.
 	//
-	// An absent field and an explicitly empty array are both rejected: jsontext
-	// preserves the raw bytes, so `[]` decodes to a two-byte value that a plain
-	// length check would accept.
-	if len(raw.Messages) == 0 || string(raw.Messages) == "[]" || string(raw.Messages) == "null" {
+	// An absent field and an explicitly empty array are both rejected: raw
+	// bytes are preserved, so `[]` (or `[ ]`) is not caught by a length check.
+	messages, ok := fields["messages"]
+	if !ok {
 		return "", false
 	}
-	h := sha256.New()
-	writeField := func(name string, v jsontext.Value) {
-		if len(v) == 0 {
-			return
+	messages = bytes.TrimSpace(messages)
+	if len(messages) == 0 || bytes.Equal(messages, []byte("[]")) || bytes.Equal(messages, []byte("null")) {
+		return "", false
+	}
+	names := make([]string, 0, len(fields))
+	for name := range fields {
+		if _, skip := nonSemanticBodyFields[name]; skip {
+			continue
 		}
-		h.Write([]byte(name))
-		h.Write([]byte{0})
-		h.Write(v)
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	h := sha256.New()
+	writeTag := func(tag string) {
+		h.Write([]byte(tag))
 		h.Write([]byte{0})
 	}
-	// A fixed field order keeps the digest independent of the map above.
-	h.Write([]byte(model))
+	writeLengthPrefixed := func(value []byte) {
+		var size [8]byte
+		binary.BigEndian.PutUint64(size[:], uint64(len(value)))
+		h.Write(size[:])
+		h.Write(value)
+	}
+
+	h.Write([]byte(hashVersion))
 	h.Write([]byte{0})
-	writeField("messages", raw.Messages)
-	writeField("system", raw.System)
-	writeField("tools", raw.Tools)
-	writeField("temperature", raw.Temperature)
-	writeField("top_p", raw.TopP)
-	writeField("max_tokens", raw.MaxTokens)
-	// The provider-routing steer last, only when present: two requests that
-	// differ only in it can be served by different providers, so one exact
-	// key would replay a provider's answer to the client that excluded it.
-	// A steer-less request keeps its historical key.
+
+	writeTag(hashModelSection)
+	writeLengthPrefixed([]byte(model))
+
+	writeTag(hashBodySection)
+	var fieldCount [8]byte
+	binary.BigEndian.PutUint64(fieldCount[:], uint64(len(names)))
+	h.Write(fieldCount[:])
+	for _, name := range names {
+		writeLengthPrefixed([]byte(name))
+		writeLengthPrefixed(fields[name])
+	}
+
+	// The provider-routing steer gets its own tagged section, only when
+	// present: two requests that differ only in it can be served by different
+	// providers, so one exact key would replay a provider's answer to the
+	// client that excluded it.
 	if len(steer) > 0 {
-		h.Write([]byte("steer"))
-		h.Write([]byte{0})
-		h.Write(steer)
-		h.Write([]byte{0})
+		writeTag(hashSteerSection)
+		writeLengthPrefixed(steer)
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
 }

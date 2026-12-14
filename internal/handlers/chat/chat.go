@@ -72,7 +72,19 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// A "(level)" suffix is a request override, not part of the model id: it
 	// comes off the name before the name is resolved against the aliases and
 	// the combos, and the intent it carries travels on the context.
-	modelName, suffixIntent := thinking.ParseSuffix(reqBody.Model)
+	// The raw client spelling is cache identity, not routing: the exact-prompt
+	// hash covers the body's answer-semantic fields (reasoning, tool_choice,
+	// response_format, ...) and the raw model argument, so "combo(low)" and
+	// "combo(high)" stay distinct even when the body bytes are equal.
+	// Normalizing it before hashing merged the two into one entry.
+	requestedModel := reqBody.Model
+	modelName, suffixIntent := thinking.ParseSuffix(requestedModel)
+	// The suffix is a request override, not part of the model id: after this
+	// point routing, bypass detection, the budget target and audit fields read
+	// the clean id. Cache identity keeps the raw name above. Leaving the raw
+	// value in reqBody.Model let a later pre-resolution path see a name no
+	// combo is stored under.
+	reqBody.Model = modelName
 
 	if reqBody.Model == "" {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "missing model")
@@ -109,6 +121,12 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// The access gate reads the holders off the request context, so the
 	// request has to carry the context that holds them.
 	r = r.WithContext(ctx)
+	// An incomplete capability scan is refused before any cache, classifier or
+	// dispatch: a partial report could hide a late image and send it to a
+	// text-only seat.
+	if !validateRequestBoundary(w, body) {
+		return
+	}
 	// Per-key model policy runs after the bypass path — synthetic warmup and
 	// keepalive traffic never reaches a provider, so it is not an access
 	// request — and before resolveModel, so a denied model never reaches
@@ -195,14 +213,18 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// whole, and hashing it would mean buffering the response this layer exists
 	// to avoid.
 	if !reqBody.Stream && h.PromptCache != nil && h.TokenSaver != nil && h.TokenSaver.PromptCacheEnabled() {
-		if key, ok := promptcache.HashRequest(reqBody.Model, body, steer); ok {
+		// Exact identity is the RAW requested name plus every answer-semantic
+		// body member HashRequest reads. The normalized name would collapse a
+		// level suffix; the body's own model member is left out because the raw
+		// name is already an argument.
+		if key, ok := promptcache.HashRequest(requestedModel, body, steer); ok {
 			if entry, hit := h.PromptCache.Get(key); hit {
 				w.Header().Set("Content-Type", entry.ContentType)
 				w.Header().Set("X-Cache", "HIT")
 				w.Header().Set("X-Prompt-Cache", "exact")
 				w.WriteHeader(entry.StatusCode)
 				_, _ = w.Write(entry.Body)
-				log.Info("chat", "prompt cache hit", "model", reqBody.Model, "bytes", len(entry.Body))
+				log.Info("chat", "prompt cache hit", "model", requestedModel, "bytes", len(entry.Body))
 				return
 			}
 			// Store on the way out. The writer is only armed when the request is
@@ -216,7 +238,7 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 					// assumed here, so the two cannot disagree about what is
 					// storable.
 					if int64(capture.body.Len()) <= h.PromptCache.MaxEntryBytes() {
-						h.PromptCache.Set(key, reqBody.Model, "application/json", http.StatusOK, capture.body.Bytes(), false)
+						h.PromptCache.Set(key, requestedModel, "application/json", http.StatusOK, capture.body.Bytes(), false)
 					}
 				}
 			}()
@@ -228,6 +250,17 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// Opt-in tier-auto selection runs before the parent's prompt, timeout,
+	// budget and strategy state: the chosen child's contract governs. A
+	// non-tier request returns unchanged.
+	ctx, tierOut, tierErr := h.applyTierAutoRouting(ctx, prefs, modelName, modelInfo, body)
+	if tierErr != nil {
+		writeTierError(ctx, w, tierErr)
+		return
+	}
+	modelInfo = tierOut.Info
+	writeTierRoutingHeaders(w, tierOut.Decision)
 
 	if !enforceProviderPermission(w, r, modelInfo) {
 		return
@@ -249,7 +282,19 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		var augmented []string
+		var comboStrategy string
+		var injected []string
+		if modelInfo.RoutingCombo != "" {
+			var tierCapErr error
+			augmented, comboStrategy, injected, tierCapErr = h.applyTierCapacityPolicy(ctx, modelInfo, modelInfo.ComboModels, modelInfo.Strategy, nil, requiredCaps)
+			if tierCapErr != nil {
+				writeTierCapacityError(ctx, w, tierCapErr)
+				return
+			}
+		} else {
+			augmented, comboStrategy, injected = h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		}
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -258,6 +303,22 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 			return
 		}
 		augmented = filtered
+		if rejectTierFusion(w, modelInfo) {
+			return
+		}
+		// The child combo's budget is the one that governs a tier-auto turn;
+		// the parent is only the selector. Admission runs before the strategy
+		// branch so every combo shape is charged once and withheld at its
+		// ceiling, and a withheld turn degrades to the first member exactly as
+		// the non-combo request would have been served.
+		budgetCombo := tierRoutingCombo(ctx, modelName)
+		if !h.admitComboDispatch(budgetCombo) {
+			if rejectTierBudget(w, modelInfo) {
+				return
+			}
+			h.handleSingleModel(ctx, w, body, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, false)
+			return
+		}
 		if modelInfo.Strategy == "fusion" {
 			// Upstream hands the fusion panel the combo's own models, never the
 			// augmented list: a capacity-adapter model is a serial fallback, and
@@ -270,18 +331,6 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		// let a text-only upstream reject the whole conversation on a block
 		// this turn does not need.
 		body = maybeStripLegacyMediaBytes(body, augmented)
-		if h.comboBudgetExhausted(reqBody.Model) {
-			// The combo spent its call ceiling inside this window, so it is
-			// withheld rather than reordered: a budget exists to stop the spend
-			// behind the combo, not to try a different model next. The first
-			// member is served as a plain single-model request, which is the
-			// same shape the request would have had without the combo.
-			log.Info("combo", "budget ceiling reached, combo withheld", "combo", reqBody.Model)
-			h.recordComboBudgetCall(reqBody.Model)
-			h.handleSingleModel(ctx, w, body, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, false)
-			return
-		}
-		h.recordComboBudgetCall(reqBody.Model)
 		h.handleComboFallback(ctx, w, body, augmented, comboStrategy, reqBody.Stream, false, reqBody.Model, modelInfo.StickyLimit, injected...)
 		return
 	}

@@ -179,6 +179,22 @@ func (b *ResponsesBridge) OpenAIUsage() *translator.OpenAIUsage {
 	return b.state.RawUsage
 }
 
+// Fail closes the bridge after the upstream stream died: the client is told
+// the turn failed instead of receiving the response.completed a clean flush
+// would fabricate. The deferred Close becomes a no-op because finished is set.
+func (b *ResponsesBridge) Fail(errData map[string]any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.watchdog.stop()
+	if b.err != nil || b.finished {
+		return
+	}
+	b.finished = true
+	if err := b.write([]byte(translator.FormatResponsesFailedSSE(errData))); err != nil {
+		b.err = err
+	}
+}
+
 // Close flushes whatever the upstream left open. A truncated stream must not
 // swallow response.completed: without a terminal event the client waits forever
 // for a turn that already ended.
@@ -267,10 +283,31 @@ func StreamChatToResponses(ctx context.Context, w http.ResponseWriter, upstream 
 	if bridge.Err() != nil {
 		return fmt.Errorf("write to client: %w", bridge.Err())
 	}
+	if err != nil {
+		// The upstream died after the 200 was committed. Emitting the
+		// response.completed the deferred Close would flush would dress a
+		// dropped connection up as a finished turn; the client gets
+		// response.failed instead. No replay: bytes already went out.
+		code, message := proxy.ClassifyStreamAbort(err)
+		bridge.Fail(map[string]any{"code": responsesFailureCode(code), "message": message})
+	}
 	if u := bridge.OpenAIUsage(); u != nil {
 		translator.SetUsage(ctx, u)
 	}
 	return err
+}
+
+// responsesFailureCode names the Responses error code for the in-band status
+// ClassifyStreamAbort reported, mirroring the OpenAI error frame's vocabulary.
+func responsesFailureCode(status int) string {
+	switch status {
+	case 499:
+		return "request_aborted"
+	case 504:
+		return "gateway_timeout"
+	default:
+		return "upstream_error"
+	}
 }
 
 // responsesWriter wraps the client writer with the bookkeeping every translated

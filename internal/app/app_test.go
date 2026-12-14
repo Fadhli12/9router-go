@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"9router/proxy/internal/app"
@@ -186,7 +187,7 @@ func TestDatabaseModule(t *testing.T) {
 func TestDatabaseModule_SecondBootAfterAFirstOneWasClosed(t *testing.T) {
 	resetProcessGlobals(t)
 
-	boot := func(t *testing.T) *sql.DB {
+	boot := func(t *testing.T) (*sql.DB, func()) {
 		t.Helper()
 		cfg := &config.Config{
 			DatabasePath: filepath.Join(t.TempDir(), "test.sqlite"),
@@ -202,20 +203,31 @@ func TestDatabaseModule_SecondBootAfterAFirstOneWasClosed(t *testing.T) {
 		if err := fxApp.Start(context.Background()); err != nil {
 			t.Fatalf("DatabaseModule Start failed: %v", err)
 		}
-		t.Cleanup(func() { _ = fxApp.Stop(context.Background()) })
-		return conn
+		var once sync.Once
+		stop := func() {
+			once.Do(func() { _ = fxApp.Stop(context.Background()) })
+		}
+		// Fallback for a failing assertion before the explicit stop: Stop is
+		// idempotent, so a later explicit call stays safe.
+		t.Cleanup(stop)
+		return conn, stop
 	}
 
-	first := boot(t)
+	first, stopFirst := boot(t)
 	if err := first.Ping(); err != nil {
 		t.Fatalf("first boot is not usable: %v", err)
 	}
 
-	// The first boot's cleanup closed the handle. A second boot must not
-	// inherit that closed one.
+	// Stop the first app BEFORE resetting the process globals: the reset
+	// closes the global handle, and the app's backup worker may still be
+	// using it. fx Stop joins that worker.
+	stopFirst()
+
+	// The first boot's app is stopped and its handle closed. A second boot
+	// must not inherit that closed one.
 	resetProcessGlobals(t)
 
-	second := boot(t)
+	second, _ := boot(t)
 	if err := second.Ping(); err != nil {
 		t.Fatalf("second boot inherited a closed handle: %v", err)
 	}

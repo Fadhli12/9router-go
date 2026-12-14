@@ -3,6 +3,7 @@
 package integration
 
 import (
+	"bytes"
 	"context"
 
 	"fmt"
@@ -63,6 +64,11 @@ func (e *Env) NewUpstream(t *testing.T, handler http.HandlerFunc) *Upstream {
 			Method: r.Method, Path: r.URL.Path, Header: r.Clone(r.Context()).Header, Body: body,
 		})
 		up.mu.Unlock()
+		// Recording consumed the body; the handler is entitled to read the
+		// same request it was given. Without the restore a handler that
+		// inspects r.Body sees an empty payload and silently takes its
+		// default branch.
+		r.Body = io.NopCloser(bytes.NewReader(body))
 		handler(w, r)
 	}))
 	t.Cleanup(up.Close)

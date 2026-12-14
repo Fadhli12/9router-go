@@ -138,7 +138,14 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// Unified thinking normalisation, inbound half: capture the client's
 	// reasoning intent before any converter rewrites the body. model stays
 	// the requested id for logs/usage; wireModel is suffix-free.
-	body, wireModel, thinkingIntent := h.prepareInboundThinking(ctx, provider, model, body, f.Endpoint == "/v1/v1/messages" || f.Endpoint == "/v1/messages")
+	// A classifier sub-call gets a suffix-free model at the thinking boundary:
+	// even a suffix that slipped past the classifier's own strip is a caller
+	// override, not a classifier setting.
+	thinkingModel := model
+	if thinking.InClassifierScope(ctx) {
+		thinkingModel = thinking.StripSuffix(model)
+	}
+	body, wireModel, thinkingIntent := h.prepareInboundThinking(ctx, provider, thinkingModel, body, f.Endpoint == "/v1/v1/messages" || f.Endpoint == "/v1/messages")
 	ctx = translator.WithUsageCapture(ctx)
 
 	providerCfg, err := h.getProviderConfigCtx(ctx, provider, connData)
@@ -252,6 +259,18 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// anthropic-beta merge below; only Anthropic's own wants the beta query and
 	// the OAuth cloaking, which stay on isAnthropic alone.
 	upstreamClaude := isAnthropic || servesClaudeMessages(provider, providerCfg) || providerCfg.ClaudeMessagesURL != ""
+	// The classifier's 32-token ceiling is only a guarantee on a lane whose
+	// final payload this handler can still bound. Codex, OpenCode, OpenCode Go,
+	// Muse and the native Gemini/Claude lanes raise or delete output limits
+	// inside their own executor, after the body below is handed over, so a
+	// handler-side clamp would be a promise the wire does not keep. Refuse
+	// those classifier configs explicitly instead of silently falling back.
+	exec := resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude, connData)
+	if thinking.InClassifierScope(ctx) {
+		if laneErr := classifierLaneRefusal(exec, providerCfg, claudeNative, upstreamClaude, customJSON); laneErr != nil {
+			return laneErr
+		}
+	}
 	compressStart := time.Now()
 	pipedBody, origTokens, savedTokens, savedPct := h.applyTokenSavers(ctx, body, claudeNative, provider, model)
 	compressDurMs := int(time.Since(compressStart).Milliseconds())
@@ -556,6 +575,19 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 	}
 
+	// Last hand on the classifier body, after every normalisation: its
+	// reasoning intent is masked, but a provider pass could still have
+	// written a reasoning field or widened the output budget. The wire the
+	// executor receives must carry at most the 32-token ceiling and no
+	// reasoning budget; a body that cannot be bounded refuses the call.
+	if thinking.InClassifierScope(ctx) {
+		bounded, boundErr := enforceClassifierOutputCeiling(pipedBody)
+		if boundErr != nil {
+			return &ErrPolicyUnavailable{Message: "tier-auto: classifier request could not be bounded: " + boundErr.Error()}
+		}
+		pipedBody = bounded
+	}
+
 	// Strict pattern validation: strip regex lookarounds and malformed patterns
 	// that OpenAI, DeepSeek, and strict JSON Schema validators reject with HTTP 400.
 	if !claudeNative && !upstreamClaude {
@@ -754,7 +786,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// can see how much of the window this turn used.
 	injectContextHeaders(w, resolveContextBudget(ctx, provider, model, pipedBody))
 
-	if exec := resolveExecutor(provider, wireModel, providerCfg, claudeNative, upstreamClaude, connData); exec != nil {
+	if exec != nil {
 		execReq := &executor.Request{
 			Ctx:          ctx,
 			Client:       httpClient,

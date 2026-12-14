@@ -80,14 +80,29 @@ func ProvideDatabase(lc fx.Lifecycle, cfg *config.Config) (*sql.DB, error) {
 	repo := db.NewRepo(conn)
 	backupDir := filepath.Join(filepath.Dir(cfg.DatabasePath), "backups")
 	backupCtx, backupCancel := context.WithCancel(context.Background())
-	repo.StartBackupWorker(backupCtx, backupDir, 7, func(err error) {
+	backupDone := repo.StartBackupWorker(backupCtx, backupDir, 7, func(err error) {
 		log.Warn("db", "scheduled backup failed", "error", err)
 	})
 
 	lc.Append(fx.Hook{
 		OnStop: func(ctx context.Context) error {
 			backupCancel()
-			return conn.Close()
+			// Wait for the worker before closing the connection: it may be
+			// inside PerformBackup, and a backup that outlives the close both
+			// logs a spurious failure and writes into the backup directory
+			// while the caller is tearing it down. Bounded by the shutdown
+			// deadline fx passes in.
+			select {
+			case <-backupDone:
+				return conn.Close()
+			case <-ctx.Done():
+				// The deadline won while the worker may still be using the
+				// connection. Do not close it underneath that use: report the
+				// deadline and leave the handle with its existing owner (the
+				// process-wide singleton, or the test reset helper) instead.
+				log.Warn("db", "backup worker did not stop before the shutdown deadline", "error", ctx.Err())
+				return fmt.Errorf("wait for backup worker: %w", ctx.Err())
+			}
 		},
 	})
 

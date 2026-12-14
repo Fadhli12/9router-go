@@ -4,7 +4,10 @@ package middleware
 // the retry delay a refused charge reports.
 
 import (
+	"context"
 	"time"
+
+	"9router/proxy/internal/models"
 )
 
 // SettleTokenUsage reconciles a reservation against what the turn actually cost.
@@ -100,6 +103,18 @@ func (rl *RateLimiter) checkTPM(keyID string, tpm int, tokens int, now time.Time
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	bucket := rl.refillTPMLocked(keyID, tpm, now)
+	if bucket.tokens < float64(tokens) {
+		return false
+	}
+
+	bucket.tokens -= float64(tokens)
+	return true
+}
+
+// refillTPMLocked returns the key's token bucket at now, creating it full and
+// applying the continuous refill. The caller holds rl.mu.
+func (rl *RateLimiter) refillTPMLocked(keyID string, tpm int, now time.Time) *tokenBucket {
 	bucket, exists := rl.tokens[keyID]
 	if !exists {
 		bucket = &tokenBucket{
@@ -108,8 +123,6 @@ func (rl *RateLimiter) checkTPM(keyID string, tpm int, tokens int, now time.Time
 		}
 		rl.tokens[keyID] = bucket
 	}
-
-	// Refill tokens based on elapsed time
 	elapsed := now.Sub(bucket.lastRefill).Seconds()
 	if elapsed > 0 {
 		refillRate := float64(tpm) / rl.window.Seconds()
@@ -119,13 +132,47 @@ func (rl *RateLimiter) checkTPM(keyID string, tpm int, tokens int, now time.Time
 		}
 		bucket.lastRefill = now
 	}
+	return bucket
+}
 
-	if bucket.tokens < float64(tokens) {
-		return false
+// ReserveClassifierTPM charges one classifier sub-call against the key's token
+// bucket only. It deliberately does not call Acquire: the request already holds
+// its RPM/concurrency slot, and asking for a second one on a key capped at
+// concurrency 1 would deadlock the very request that owns the slot.
+//
+// The returned settle function reconciles an under-estimate with the real
+// classifier usage. A refused reservation means the classifier must not run;
+// the caller must surface a typed budget refusal, never a tier fallback.
+func (rl *RateLimiter) ReserveClassifierTPM(ctx context.Context, d Defaults, key *models.APIKey, tokens int) (func(actual int), bool) {
+	noop := func(int) {}
+	if rl == nil || key == nil || tokens <= 0 {
+		return noop, true
 	}
+	limit := rl.EffectiveTPM(ctx, d, key)
+	if limit <= 0 {
+		return noop, true
+	}
+	if allowed, _, _ := rl.checkTPMOnly(key.ID, limit, tokens); !allowed {
+		return nil, false
+	}
+	return func(actual int) { rl.SettleTokenUsage(key.ID, limit, tokens, actual) }, true
+}
 
-	bucket.tokens -= float64(tokens)
-	return true
+// TPMHeadroom reports the tokens left in the key's bucket after refill. It
+// never charges. A key with no TPM limit reports a large sentinel so a caller
+// can treat "not armed" as unlimited.
+func (rl *RateLimiter) TPMHeadroom(ctx context.Context, d Defaults, key *models.APIKey) int {
+	if rl == nil || key == nil {
+		return int(^uint(0) >> 1)
+	}
+	limit := rl.EffectiveTPM(ctx, d, key)
+	if limit <= 0 {
+		return int(^uint(0) >> 1)
+	}
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+	bucket := rl.refillTPMLocked(key.ID, limit, time.Now())
+	return int(bucket.tokens)
 }
 
 func (rl *RateLimiter) tpmRetryAfter(keyID string, tpm int, tokens int) int {
