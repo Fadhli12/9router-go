@@ -48,15 +48,43 @@ func TestComboBudgetGateAdmitsUntilCeiling(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 
 	for i := 1; i <= 3; i++ {
-		if !h.admitComboDispatch("cheap") {
+		if !h.admitComboDispatch(context.Background(), "cheap") {
 			t.Fatalf("request %d must be admitted: ceiling is 3", i)
 		}
 	}
-	if h.admitComboDispatch("cheap") {
+	if h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("request 4 must be withheld: ceiling of 3 reached")
 	}
-	if h.admitComboDispatch("cheap") {
+	if h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("combo must stay withheld after a refused request is charged")
+	}
+}
+
+// TestAdmitComboBudgetSharesRequestSettingsRead pins the ctx contract: two
+// admissions inside one request take the settings row from the request holder,
+// so they pay one row read between them. Before admitComboBudget took ctx it
+// called GetSettings directly, bypassing the holder, and one combo request paid
+// two reads (pinned by TestRequestReadsComboSettingsRowOncePerRequest).
+func TestAdmitComboBudgetSharesRequestSettingsRead(t *testing.T) {
+	database, _, cleanup := setupRequestReadsDB(t)
+	defer cleanup()
+	if _, err := database.Exec(
+		`INSERT INTO settings (id, data) VALUES (1, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data`,
+		`{"comboStrategies":{"cheap":{"budgetCalls":2}}}`,
+	); err != nil {
+		t.Fatalf("insert settings: %v", err)
+	}
+	h := &ChatHandler{Repo: db.NewRepo(database)}
+	ctx := withRequestMemos(context.Background())
+
+	resetRequestReads()
+	for i := 1; i <= 2; i++ {
+		if !h.admitComboDispatch(ctx, "cheap") {
+			t.Fatalf("dispatch %d must be admitted: ceiling is 2", i)
+		}
+	}
+	if got := requestReadCount("settings_row"); got != 1 {
+		t.Fatalf("two admissions read the settings row %d times, want exactly 1", got)
 	}
 }
 
@@ -66,7 +94,7 @@ func TestComboBudgetZeroMeansUnlimited(t *testing.T) {
 	repo := budgetComboDB(t, `"plain":{"stickyLimit":2}`)
 	h := &ChatHandler{Repo: repo}
 	for range 50 {
-		if !h.admitComboDispatch("plain") {
+		if !h.admitComboDispatch(context.Background(), "plain") {
 			t.Fatal("unbounded combo must never gate")
 		}
 	}
@@ -79,7 +107,7 @@ func TestComboBudgetUnknownComboDoesNotGate(t *testing.T) {
 	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1}`)
 	h := &ChatHandler{Repo: repo}
 	for range 5 {
-		if !h.admitComboDispatch("never-configured") {
+		if !h.admitComboDispatch(context.Background(), "never-configured") {
 			t.Fatal("unconfigured combo must never gate")
 		}
 	}
@@ -90,13 +118,13 @@ func TestComboBudgetUnknownComboDoesNotGate(t *testing.T) {
 func TestComboBudgetPerComboIsolation(t *testing.T) {
 	repo := budgetComboDB(t, `"a":{"budgetCalls":2},"b":{"budgetCalls":2}`)
 	h := &ChatHandler{Repo: repo}
-	if !h.admitComboDispatch("a") || !h.admitComboDispatch("a") {
+	if !h.admitComboDispatch(context.Background(), "a") || !h.admitComboDispatch(context.Background(), "a") {
 		t.Fatal("setup: combo a must admit its first two calls")
 	}
-	if h.admitComboDispatch("a") {
+	if h.admitComboDispatch(context.Background(), "a") {
 		t.Fatal("combo a must be capped")
 	}
-	if !h.admitComboDispatch("b") {
+	if !h.admitComboDispatch(context.Background(), "b") {
 		t.Fatal("combo b must not inherit combo a's spend")
 	}
 }
@@ -116,7 +144,7 @@ func TestComboBudgetPruneUsesEachEntryOwnWindow(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 
 	// slow spends its whole ceiling inside its own window.
-	if !h.admitComboDispatch("slow") || !h.admitComboDispatch("slow") {
+	if !h.admitComboDispatch(context.Background(), "slow") || !h.admitComboDispatch(context.Background(), "slow") {
 		t.Fatal("setup: slow must admit its first two calls")
 	}
 	if got := comboBudgetCount(h, "slow"); got < 2 {
@@ -130,7 +158,7 @@ func TestComboBudgetPruneUsesEachEntryOwnWindow(t *testing.T) {
 	h.comboBudgetMu.Unlock()
 
 	// fast records once, which runs the prune pass.
-	if !h.admitComboDispatch("fast") {
+	if !h.admitComboDispatch(context.Background(), "fast") {
 		t.Fatal("setup: fast must admit its first call")
 	}
 
@@ -151,10 +179,10 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 	// long spends its own ceiling, so the assertion is about the prune
 	// preserving an already-capped neighbour rather than about counting.
-	if !h.admitComboDispatch("long") || !h.admitComboDispatch("long") {
+	if !h.admitComboDispatch(context.Background(), "long") || !h.admitComboDispatch(context.Background(), "long") {
 		t.Fatal("setup: long must admit its first two calls")
 	}
-	if !h.admitComboDispatch("short") {
+	if !h.admitComboDispatch(context.Background(), "short") {
 		t.Fatal("setup: short must admit its first call")
 	}
 	h.comboBudgetMu.Lock()
@@ -163,7 +191,7 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 	h.comboBudgetMu.Unlock()
 	// long records again (refused at its ceiling), which runs the prune pass
 	// over the other entries.
-	_ = h.admitComboDispatch("long")
+	_ = h.admitComboDispatch(context.Background(), "long")
 	h.comboBudgetMu.Lock()
 	_, shortAlive := h.comboBudget["short"]
 	longCount := 0
@@ -191,10 +219,10 @@ func TestComboBudgetWindowRecycles(t *testing.T) {
 	// deterministically by backdating WindowStart.
 	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1,"budgetWindowMs":3600000}`)
 	h := &ChatHandler{Repo: repo}
-	if !h.admitComboDispatch("cheap") {
+	if !h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("setup: the first call must be admitted")
 	}
-	if h.admitComboDispatch("cheap") {
+	if h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("combo must be capped immediately after the ceiling")
 	}
 	// The window elapses: backdate the entry so the recycle is observed
@@ -202,7 +230,7 @@ func TestComboBudgetWindowRecycles(t *testing.T) {
 	h.comboBudgetMu.Lock()
 	h.comboBudget["cheap"].WindowStart = h.comboBudget["cheap"].WindowStart.Add(-2 * time.Hour)
 	h.comboBudgetMu.Unlock()
-	if !h.admitComboDispatch("cheap") {
+	if !h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("expired window must admit the combo again")
 	}
 }

@@ -345,6 +345,12 @@ func probeProviderErrorMessage(body []byte, fallback string) string {
 // persistProbeResult writes the probe outcome back to the connection row:
 // testStatus, lastError/lastErrorAt and any refreshed credentials.
 func (h *DashboardHandler) persistProbeResult(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, out probeOutcome) {
+	if out.retained {
+		// The refresh was fail-soft: no credential was minted. Keep the row's
+		// token, expiry, parks and status exactly as they are rather than
+		// stamping a verdict (or clearing a lock) no exchange proved.
+		return
+	}
 	if out.valid {
 		raw["testStatus"] = "active"
 		if out.message != "" {

@@ -94,18 +94,24 @@ func (h *ChatHandler) pruneComboBudgetLocked(recording string, fallbackWindowMs 
 // admitComboBudget atomically checks and charges one dispatch against
 // comboName's call budget, reading the configuration once.
 //
+// The configuration comes from the request's settings holder (ctx), not from a
+// fresh GetSettings: admission runs inside a request that already read the row,
+// so a direct query would be a second read of data that cannot change within
+// the request. Without a holder the lookup still answers correctly, paying one
+// row read exactly as before.
+//
 // The window init, the ceiling check, the increment and the prune all happen
 // under one comboBudgetMu hold. The old split (comboBudgetExhausted followed by
 // recordComboBudgetCall, two separate locks) let every concurrent request
 // observe a free slot before any of them charged it, so N requests slipped past
 // a ceiling of 1. A refused call is charged too, so retrying a withheld combo
 // cannot beat the cap.
-func (h *ChatHandler) admitComboBudget(comboName string) bool {
+func (h *ChatHandler) admitComboBudget(ctx context.Context, comboName string) bool {
 	if h == nil || h.Repo == nil {
 		return true
 	}
-	settings, err := h.Repo.GetSettings()
-	if err != nil || settings == nil {
+	settings := h.settingsForRequest(ctx)
+	if settings == nil {
 		return true
 	}
 	cfg, ok := settings.ComboStrategies[comboName]

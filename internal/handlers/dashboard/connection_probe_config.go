@@ -38,7 +38,6 @@ const (
 	kilocodeProbeURL         = "https://api.kilo.ai/api/profile"
 	clineProbeURL            = "https://api.cline.bot/api/v1/users/me"
 	googleUserinfoURL        = "https://www.googleapis.com/oauth2/v1/userinfo?alt=json"
-	codexProbeURL            = "https://chatgpt.com/backend-api/codex/responses"
 	cloudCodeAssistProbeURL  = "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist"
 	cloudCodeAssistProbeBody = `{"metadata":{"ideType":"IDE_UNSPECIFIED","platform":"PLATFORM_UNSPECIFIED","pluginType":"GEMINI"}}`
 	// Meta's Model API lists its own catalogue for the credential that is
@@ -97,6 +96,9 @@ type probeOutcome struct {
 	message   string
 	refreshed bool
 	tokens    *oauth.TokenResult
+	// retained marks a fail-soft refresh: no new credential exists, so the
+	// outcome must not be persisted as a rotation or clear any lock.
+	retained  bool
 	appealURL string // Google appeal link for a TOS-banned Antigravity account
 }
 
@@ -252,6 +254,9 @@ var oauthProbeConfigs = map[string]oauthProbeConfig{
 	"devin":     {tokenExists: true},
 	"devin-cli": {tokenExists: true},
 	"agy-acp":   {tokenExists: true},
+	// opencode-acp drives the local OpenCode CLI: the credential is the
+	// CLI's own signed-in session, not a token on the connection.
+	"opencode-acp": {tokenExists: true},
 	"kimchi": {
 		url: kimchiProbeURL, method: http.MethodGet,
 		authHeader: "Authorization", authPrefix: "Bearer ",

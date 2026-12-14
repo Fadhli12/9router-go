@@ -357,7 +357,12 @@ func appendStaticModel(data []ModelInfoObject, seen map[string]bool, alias, mode
 	seen[fullID] = true
 
 	var ctxLen, maxOut int
-	caps := providers.GetCapabilitiesDetailForModel(alias, modelID)
+	// Codex declares its windows and effort levels under the provider ID, not the public prefix.
+	provider := alias
+	if alias == "cx" {
+		provider = "codex"
+	}
+	caps := providers.GetCapabilitiesDetailForModel(provider, modelID)
 	if caps.ContextWindow > 0 && ctxLen == 0 {
 		ctxLen = caps.ContextWindow
 	}
@@ -373,7 +378,7 @@ func appendStaticModel(data []ModelInfoObject, seen map[string]bool, alias, mode
 		Capabilities:        &caps,
 		ContextLength:       optionalTokenLimit(ctxLen),
 		MaxCompletionTokens: optionalTokenLimit(maxOut),
-		ThinkingLevels:      providers.GetThinkingLevels(alias, modelID),
+		ThinkingLevels:      providers.GetThinkingLevels(provider, modelID),
 		InputModalities:     inMod,
 		OutputModalities:    outMod,
 		Pricing:             pricing.BuildOpenRouterPricing(alias, modelID),

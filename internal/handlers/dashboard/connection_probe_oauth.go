@@ -56,6 +56,12 @@ func (h *DashboardHandler) probeOAuthConnection(ctx context.Context, conn *model
 		if tokens == nil {
 			return probeOutcome{message: "Token expired and refresh failed"}
 		}
+		if tokens.RetainedToken {
+			// Fail-soft: the refresher kept the stored token and minted nothing.
+			// The expiry is still in the past, so there is no success to claim
+			// and nothing to persist.
+			return probeOutcome{message: "Token refresh temporarily unavailable", retained: true}
+		}
 		accessToken = tokens.AccessToken
 		if provider == "nous" && tokens.APIKey != "" {
 			accessToken = tokens.APIKey
@@ -81,6 +87,9 @@ func (h *DashboardHandler) probeOAuthConnection(ctx context.Context, conn *model
 		}
 		if attempt.status == http.StatusUnauthorized && cfg.refreshable && !refreshed && data.RefreshToken != "" {
 			retryTokens := h.refreshConnectionToken(ctx, conn.ID, provider, data, client)
+			if retryTokens != nil && retryTokens.RetainedToken {
+				return probeOutcome{message: "Token refresh temporarily unavailable", retained: true}
+			}
 			if retryTokens == nil || retryTokens.AccessToken == "" {
 				return probeOutcome{message: "Token invalid or revoked"}
 			}
@@ -110,6 +119,9 @@ func (h *DashboardHandler) probeOAuthEndpoint(ctx context.Context, connectionID,
 	}
 	if attempt.status == http.StatusUnauthorized && cfg.refreshable && !refreshed && data.RefreshToken != "" {
 		retryTokens := h.refreshConnectionToken(ctx, connectionID, provider, data, client)
+		if retryTokens != nil && retryTokens.RetainedToken {
+			return probeOutcome{message: "Token refresh temporarily unavailable", retained: true}
+		}
 		if retryTokens != nil {
 			retryToken := retryTokens.AccessToken
 			if provider == "nous" && retryTokens.APIKey != "" {
@@ -158,6 +170,9 @@ func (h *DashboardHandler) probeCline(ctx context.Context, connectionID string, 
 		return initial
 	}
 	retryTokens := h.refreshConnectionToken(ctx, connectionID, "cline", data, client)
+	if retryTokens != nil && retryTokens.RetainedToken {
+		return probeOutcome{message: "Token refresh temporarily unavailable", retained: true}
+	}
 	if retryTokens == nil || retryTokens.AccessToken == "" {
 		return probeOutcome{message: "Token invalid or revoked"}
 	}
@@ -344,7 +359,10 @@ func probeCloudCodeAssist(ctx context.Context, client *http.Client, provider, ac
 // refreshConnectionToken refreshes a connection's OAuth token through the
 // shared refresher registry, holding a per-connection lock so two callers
 // can never race the same refresh token. A nil result means "cannot refresh",
-// which the callers surface exactly like upstream's failed refresh.
+// which the callers surface exactly like upstream's failed refresh. A
+// fail-soft (RetainedToken) result is returned as-is, even with an empty
+// token, so callers can refuse to persist it instead of reporting a hard
+// failure.
 func (h *DashboardHandler) refreshConnectionToken(ctx context.Context, connectionID, provider string, data connectionProbeData, client *http.Client) *oauth.TokenResult {
 	if data.RefreshToken == "" {
 		return nil
@@ -361,8 +379,16 @@ func (h *DashboardHandler) refreshConnectionToken(ctx context.Context, connectio
 			AccessToken:          data.AccessToken,
 			ProviderSpecificData: oauth.StringMap(data.ProviderSpecificData),
 		})
-		if err != nil || res == nil || res.AccessToken == "" {
+		if err != nil || res == nil {
 			return err
+		}
+		// A retained result is the fail-soft marker, and it may carry an empty
+		// token: import validation has no current token to hand back. Accept it
+		// so callers can report "temporarily unavailable" without persisting a
+		// status, error, expiry or park change. Only an unmarked empty token is
+		// a hard refresh failure.
+		if !res.RetainedToken && res.AccessToken == "" {
+			return nil
 		}
 		result = res
 		return nil

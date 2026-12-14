@@ -55,11 +55,15 @@ func rejectTierFusion(w http.ResponseWriter, info *ModelInfo) bool {
 // The caller then either refuses a tier-selected child (its selection is the
 // contract) or degrades an ordinary combo to its first member, as documented on
 // singleModelFromCombo.
-func (h *ChatHandler) admitComboDispatch(comboName string) bool {
+//
+// ctx is the request context: the budget reads its configuration through the
+// request's settings holder, so admission shares the single settings-row read
+// the rest of the request path pays instead of querying SQLite again.
+func (h *ChatHandler) admitComboDispatch(ctx context.Context, comboName string) bool {
 	if h == nil || h.Repo == nil {
 		return true
 	}
-	if h.admitComboBudget(comboName) {
+	if h.admitComboBudget(ctx, comboName) {
 		return true
 	}
 	log.Info("combo", "budget ceiling reached, combo withheld", "combo", comboName)

@@ -261,8 +261,8 @@ func TestTierAutoChildStrategyAndRotationSurvive(t *testing.T) {
 	if out.Info.Strategy != "round-robin" {
 		t.Fatalf("child strategy = %q, want round-robin", out.Info.Strategy)
 	}
-	first := h.applyComboStrategyForConversation(out.Info.Strategy, out.Info.ComboModels, out.Info.RoutingCombo, 1, true, "", out.Info.ComboModels)
-	second := h.applyComboStrategyForConversation(out.Info.Strategy, out.Info.ComboModels, out.Info.RoutingCombo, 1, true, "", out.Info.ComboModels)
+	first := h.applyComboStrategyForConversation(ctx, out.Info.Strategy, out.Info.ComboModels, out.Info.RoutingCombo, 1, true, "", out.Info.ComboModels)
+	second := h.applyComboStrategyForConversation(ctx, out.Info.Strategy, out.Info.ComboModels, out.Info.RoutingCombo, 1, true, "", out.Info.ComboModels)
 	if first[0] == second[0] {
 		t.Fatalf("child round-robin did not rotate: %v then %v", first, second)
 	}

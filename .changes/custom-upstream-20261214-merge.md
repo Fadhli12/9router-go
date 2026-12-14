@@ -1,0 +1,9 @@
+### Upstream synchronization with custom behavior preserved
+
+- Merge `luqman-v1/9router-go` main through `12153a5a9c63096b5530114979cd6088da3d7628` (merged PR #2304), including the upstream Free-Pi conversation-account pinning and MiniMax-M4 catalog changes.
+- Preserve custom tier-auto routing, compatible fallback, affinity/replay guards, atomic selected-child budgets, cache identity fixes, and operator resilience/API-key governance routes while adopting upstream request-scoped context/settings reads.
+- Keep the custom Kiro identity floor and automatic stable-release watcher instead of restoring the older upstream identity floor. Preserve suspension containment. Handle retained-token refresh results explicitly across background, chat, quota/probe, and import callers so transient failure cannot invent expiry, erase credentials, or clear parked state.
+- Preserve the existing custom Codex expiry-only dashboard validation deliberately. Upstream performs a real Codex Responses probe; this merge does not adopt that behavior because the fork's existing validation contract avoids treating upstream end-user-auth probe rejection as credential invalidity. This is a deliberate divergence, not upstream parity.
+- Restore the shared chat engine on the dashboard instance owning ban-check routes. Add route-parity regression coverage for custom operator surfaces.
+- Make external OpenCode CLI live tests explicitly opt-in and keep ordinary ACP tests deterministic with fake subprocesses. Update the Free-Pi fixture to declare its short retry interval without bypassing production cooldown or account ownership.
+- Verified with the full Go suite, `go vet`, frontend build/type-check ratchet, six CGO-disabled cross-target builds, PostgreSQL 16 differential tests (61 passed, no skips), and an isolated export/import round-trip. Final custom-preservation/integration verification must pass before release.

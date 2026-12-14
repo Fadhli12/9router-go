@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/headerquota"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
@@ -147,6 +148,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	}
 	body, wireModel, thinkingIntent := h.prepareInboundThinking(ctx, provider, thinkingModel, body, f.Endpoint == "/v1/v1/messages" || f.Endpoint == "/v1/messages")
 	ctx = translator.WithUsageCapture(ctx)
+	ctx = headerquota.WithConnectionID(ctx, connectionID)
 
 	providerCfg, err := h.getProviderConfigCtx(ctx, provider, connData)
 	if err != nil {
@@ -159,6 +161,13 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// are only rewritten when the request arrived on the Messages endpoint.
 	if claudeMessagesRequest(endpoint) {
 		providerCfg = withClaudeMessagesLane(providerCfg, connData)
+	}
+	// The client's Responses body may still be unconverted: a combo resolved a
+	// Responses-native first member, so newResponsesContext left it untouched.
+	// Convert it here for every member that cannot answer in Responses.
+	ctx, body, err = ensureResponsesChatBody(ctx, provider, wireModel, providerCfg, body)
+	if err != nil {
+		return err
 	}
 	// anthropic-compatible nodes fronting a Claude model need Anthropic-Beta flags (parity #3797).
 	// WithStaticHeader copies the config and the map, so the shared registry entry is never mutated.
@@ -195,7 +204,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	if apiKey == "" {
 		if providerCfg.DefaultAPIKey != "" {
 			apiKey = providerCfg.DefaultAPIKey
-		} else if !customJSONKeyOptional(connData) && provider != "agy-acp" {
+		} else if !customJSONKeyOptional(connData) && !isACPProvider(provider) {
 			return &upstreamError{StatusCode: http.StatusUnauthorized, Body: []byte(`{"error":{"message":"no API key found","type":"auth_error","code":401}}`)}
 		}
 	}
@@ -316,6 +325,11 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			// provider name says nothing about the shape on the wire; the body
 			// does.
 			pipedBody = executor.EnsureClaudeMessagesFor(pipedBody, provider, model)
+			// Non-Claude clients only received reasoning text, so their replayed
+			// history lacks the signed thinking Anthropic requires on the next
+			// tool turn: splice the stored blocks back in (upstream
+			// restoreSignedThinking, decolua/9router f62c8c04).
+			pipedBody = translator.RestoreClaudeStoredThinkingBody(pipedBody, provider, model, connectionID)
 		}
 		// The OpenAI→Claude conversion merges turns, so a client body whose
 		// last message was a tool result can still land on an assistant turn.
@@ -403,13 +417,16 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		}
 	}
 
-	// Sanitize tool schemas for all OpenAI-compatible providers (opencode, gemini-openai, etc.)
+	// Sanitize tool schemas for Gemini-backed OpenAI-compatible providers (gemini-openai, opencode, etc.)
 	// Fixes misplaced `required` inside `properties` and missing `items` for arrays.
-	if sanitized, err := translator.SanitizeOpenAITools(pipedBody); err == nil && sanitized != nil && string(sanitized) != string(pipedBody) {
-		log.Debug("fallback", "sanitized tools", "provider", provider, "model", model, "conn", connectionID[:min(8, len(connectionID))], "beforeBytes", len(pipedBody), "afterBytes", len(sanitized))
-		pipedBody = sanitized
-	} else if err != nil {
-		log.Warn("fallback", "sanitize failed", "provider", provider, "model", model, "error", err)
+	// Skip for OpenAI / Codex / Responses upstreams, where strict tool schemas require `additionalProperties: false`.
+	if shouldSanitizeOpenAITools(provider, providerCfg) {
+		if sanitized, err := translator.SanitizeOpenAITools(pipedBody); err == nil && sanitized != nil && string(sanitized) != string(pipedBody) {
+			log.Debug("fallback", "sanitized tools", "provider", provider, "model", model, "conn", connectionID[:min(8, len(connectionID))], "beforeBytes", len(pipedBody), "afterBytes", len(sanitized))
+			pipedBody = sanitized
+		} else if err != nil {
+			log.Warn("fallback", "sanitize failed", "provider", provider, "model", model, "error", err)
+		}
 	}
 	// DeepSeek answers 400 "Tool names must be unique" for a request that
 	// declares the same tool twice, so same-name definitions are collapsed at
@@ -811,6 +828,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 			ResponseBuf:    &streamNoteWriter{w: &metrics.ResponseBuf, note: metrics.NoteOutput},
 			StartTime:      start,
 			TTFT:           &metrics.TTFT,
+			ProxyURL:       subprocessProxyURL(connData),
 			WebSearch:      h.WebSearch,
 			WebFetch:       h.WebFetch,
 		}
@@ -890,6 +908,7 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 					ResponseBuf:    &streamNoteWriter{w: &metrics.ResponseBuf, note: metrics.NoteOutput},
 					StartTime:      start,
 					TTFT:           &metrics.TTFT,
+					ProxyURL:       subprocessProxyURL(connData),
 				}
 				if provider == "agy-acp" {
 					acpData := map[string]any{}
@@ -1181,4 +1200,13 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		return &upstreamError{StatusCode: http.StatusGatewayTimeout, Body: requestDeadlineBody(), Local: true}
 	}
 	return fwdErr
+}
+
+// shouldSanitizeOpenAITools reports whether Gemini-style tool schema sanitization
+// should run for this upstream. The sanitizer removes JSON Schema keywords such
+// as additionalProperties; only the Gemini OpenAI-compatible wire needs that
+// cleanup. OpenAI Chat Completions and Responses wires require strict schemas to
+// retain additionalProperties: false.
+func shouldSanitizeOpenAITools(_ string, cfg *providers.ProviderConfig) bool {
+	return cfg != nil && cfg.IsGeminiOpenAICompat()
 }

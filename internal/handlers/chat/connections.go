@@ -192,6 +192,13 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 			return nil, nil, fmt.Errorf("no connection for provider %s has model %s enabled", provider, model)
 		}
 
+		// A pooled Azure deployment routes to the connection that owns it;
+		// unlisted models keep every connection (upstream auth.js, 0641ab75).
+		connections = filterAzureDeploymentPools(provider, connections, model)
+		if len(connections) == 0 {
+			return nil, nil, fmt.Errorf("no azure connection owns deployment %s", model)
+		}
+
 		// Qoder has no refresh grant: an expired device token is terminal, so a
 		// credential past its persisted expiresAt must be skipped here rather
 		// than handed to the executor to fail upstream. Only qoder/qoder-cn are
@@ -256,10 +263,18 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 		var strat db.ProviderStrategy
 		hasStrat := false
 		affinityEligible := false
+		// A provider that binds conversations to accounts (free-pi) must pin
+		// the conversation to its opening account regardless of the rotation
+		// strategy: with affinity gated on round-robin/sticky only, an unset
+		// or "none" strategy let turn 2 land on another account, which
+		// upstream refuses as an ownership 403 no session rotation can repair.
+		bindsConversations := providers.BindsConversations(provider)
 		if settings != nil {
 			strat = connRotationStrategy(settings, provider)
 			hasStrat = strat.RotateStrategy != "" && strat.RotateStrategy != "none"
-			affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy)
+			affinityEligible = isAffinityEligibleStrategy(strat.RotateStrategy) || bindsConversations
+		} else {
+			affinityEligible = bindsConversations
 		}
 
 		// Check session affinity if rotation is configured and a session is identified
@@ -287,7 +302,13 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 				}
 				// If bound connection is no longer eligible (in cooldown, blocked, or not in candidate list),
 				// evict the dead binding so rotation can advance to an eligible account.
-				if conn == nil {
+				// A conversation-bound provider's binding is exempt: the bound
+				// account still owns the conversation while it cools down, and
+				// evicting here handed the next turn to an account upstream
+				// refuses. The binding survives; this turn rotates without it
+				// and the pinned owner takes the conversation back when its
+				// park expires.
+				if conn == nil && !bindsConversations {
 					h.getSessionAffinity().Evict(provider, model, sessionID)
 				}
 			}
@@ -398,9 +419,16 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 			}
 		}
 
-		// Optimistically bind session to the selected connection
+		// Optimistically bind session to the selected connection. A
+		// conversation-bound provider records the opener as a pinned
+		// ownership fact (see BindPinned); every other provider keeps the
+		// ordinary, evictable cache hint.
 		if conn != nil && !isProbe && sessionID != "" && affinityEligible {
-			h.getSessionAffinity().Bind(provider, model, sessionID, conn.ID)
+			if bindsConversations {
+				h.getSessionAffinity().BindPinned(provider, model, sessionID, conn.ID)
+			} else {
+				h.getSessionAffinity().Bind(provider, model, sessionID, conn.ID)
+			}
 		}
 		if conn == nil {
 			// Every candidate was in cooldown, so say when the first one comes

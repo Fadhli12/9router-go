@@ -1,6 +1,7 @@
 package chat
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,13 +15,13 @@ func TestAdmitComboDispatchChargesRefusal(t *testing.T) {
 	repo := budgetComboDB(t, `"cheap":{"budgetCalls":1}`)
 	h := &ChatHandler{Repo: repo}
 
-	if !h.admitComboDispatch("cheap") {
+	if !h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("first dispatch must be admitted: ceiling is 1")
 	}
-	if h.admitComboDispatch("cheap") {
+	if h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("second dispatch must be withheld at the ceiling")
 	}
-	if h.admitComboDispatch("cheap") {
+	if h.admitComboDispatch(context.Background(), "cheap") {
 		t.Fatal("the withheld dispatch must stay charged: a retry cannot beat the cap")
 	}
 }

@@ -34,7 +34,7 @@ func (h *ChatHandler) handleComboFallback(ctx context.Context, w http.ResponseWr
 	// format: inject into messages[] with claudeNative=false.
 	routingCombo := tierRoutingCombo(ctx, comboName)
 	if h.Repo != nil && routingCombo != "" {
-		if combo, err := h.Repo.GetComboByName(routingCombo); err == nil && combo != nil && combo.CustomPrompt != "" {
+		if combo, err := h.Repo.GetComboByNameForRequest(ctx, routingCombo); err == nil && combo != nil && combo.CustomPrompt != "" {
 			if next, did := tokensaver.InjectPrefixSystemPrompt(body, combo.CustomPrompt, false); did {
 				body = next
 				ctx = WithComboCustomPrompt(ctx)
@@ -66,13 +66,13 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 	// comboName.
 	routingCombo := tierRoutingCombo(ctx, comboName)
 	requestedCombo := tierRequestedCombo(ctx, comboName)
-	responseTimeout, timeoutGrace := h.comboTimeoutPolicy(routingCombo)
+	responseTimeout, timeoutGrace := h.comboTimeoutPolicy(ctx, routingCombo)
 	modelTimedOut := false
 	// Connections that failed with a retryable status this request; remaining
 	// combo models must not re-select them (same account = same 429 quota).
 	var excludeIDs []string
 
-	var settings, _ = h.Repo.GetSettings()
+	settings := h.settingsForRequest(ctx)
 
 	var models []string
 	comboModels, adapterModels = h.filterAvailableComboModels(ctx, comboModels, adapterModels)
@@ -97,7 +97,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 			models = h.applyExpiryFirstRouting(ctx, comboModels)
 		} else if strategy == "cascade" {
 			models = OrderModelsByCascade(comboModels)
-		} else if h.comboRespectsStoredOrder(routingCombo) {
+		} else if h.comboRespectsStoredOrder(ctx, routingCombo) {
 			models = slices.Clone(comboModels)
 		} else {
 			var comboOwn []string
@@ -107,13 +107,13 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 			if narrowed, _, _changed := h.applyIntentRouting(ctx, routingCombo, comboModels, body); _changed {
 				comboModels = narrowed
 			}
-			models = h.applyComboStrategyForConversation(strategy, comboModels, routingCombo, stickyLimit, detectNewTurn(body), conversationFingerprint(body), comboOwn)
+			models = h.applyComboStrategyForConversation(ctx, strategy, comboModels, routingCombo, stickyLimit, detectNewTurn(body), conversationFingerprint(body), comboOwn)
 		}
 
 		// 2. Auto-capability-switch: float models that satisfy the request's required capabilities to the front.
 		// This ensures that if the rotated model lacks required capabilities (e.g., vision), a capable model overrides it.
 		if required := DetectRequiredCapabilities(body); len(required) > 0 && len(models) > 0 {
-			reordered := ReorderByCapabilities(models, required)
+			reordered := h.reorderComboByCapabilities(models, required)
 			if len(reordered) > 0 && reordered[0] != models[0] {
 				log.Info("combo", "auto-switch", "caps", keysString(required), "model", reordered[0])
 			}
@@ -614,7 +614,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 	}
 
 	if lastErr != nil && isRetryableComboError(lastErr) {
-		if fallbackCombos := h.comboFallbackCombos(routingCombo); len(fallbackCombos) > 0 {
+		if fallbackCombos := h.comboFallbackCombos(ctx, routingCombo); len(fallbackCombos) > 0 {
 			if visited == nil {
 				visited = make(map[string]bool)
 			}
@@ -627,7 +627,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 				if h.Repo == nil {
 					continue
 				}
-				combo, err := h.Repo.GetComboByName(fbComboName)
+				combo, err := h.Repo.GetComboByNameForRequest(ctx, fbComboName)
 				log.Info("combo", "trying fallback combo repo result", "fbComboName", fbComboName, "err", err, "comboNil", combo == nil)
 				if err != nil || combo == nil || combo.Models == "" {
 					continue
@@ -661,7 +661,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 					}
 					flattened = kept
 				}
-				strat, sticky, _ := h.resolveComboRouting(combo.Name, combo.Strategy)
+				strat, sticky, _ := h.resolveComboRouting(ctx, combo.Name, combo.Strategy)
 
 				nextVisited := make(map[string]bool, len(visited)+1)
 				for k, v := range visited {
