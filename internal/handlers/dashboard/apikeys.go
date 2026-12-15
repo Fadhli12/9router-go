@@ -108,6 +108,11 @@ func (h *DashboardHandler) HandleGetApiKeys(w http.ResponseWriter, r *http.Reque
 			"rateLimitRpd":         intOrZero(k.RateLimitRPD),
 			"tokenQuota":           intOrZero(k.TokenQuota),
 			"queueTimeoutMs":       intOrZero(k.QueueTimeoutMs),
+			// The policy editor initializes these custom controls from this
+			// response. Omitting the provider restriction makes an unrelated
+			// save replace the persisted allowlist with unrestricted access.
+			"allowedProviders": stringOrEmpty(k.AllowedProviders),
+			"maxConcurrent":    intOrZero(k.MaxConcurrent),
 			// F-2 per-period budget. They travel with the row for the same
 			// reason the rate limits do: a key with a ceiling configured has to
 			// be distinguishable from one without at a glance, and omitting
@@ -150,6 +155,7 @@ func (h *DashboardHandler) HandleKeysConcurrency(w http.ResponseWriter, r *http.
 		"active": concurrency.GlobalLimiter.GetActiveCounts(),
 	})
 }
+
 // apiKeySecretFor returns the stored secret to a dashboard credential and the
 // masked value to everyone else. Rows written before issue #199 hold only an
 // argon2id verifier, so their plaintext is unrecoverable and the caller gets an

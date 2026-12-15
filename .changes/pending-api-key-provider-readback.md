@@ -1,0 +1,6 @@
+### Fixed: preserve API-key provider restrictions across dashboard edits
+
+- Include `allowedProviders` and `maxConcurrent` in the sanitized `GET /api/keys` response. These custom policy fields were persisted and scanned correctly but omitted from the dashboard response projection. Reopening the policy editor therefore showed an empty provider allowlist, and saving an unrelated change could replace the existing restriction with unrestricted access.
+- Add a handler regression that writes both fields, reads the exact key back, changes RPM, and verifies both custom values remain present. Add a real Chromium regression covering save, reload, modal reopen, unrelated RPM edit, and a second reload.
+- Both new regressions fail on base `ed3ae9d54` and pass with the fix. Interactive `agent-browser` testing independently confirms `deepseek` remains visible and persisted after changing RPM to 17; concurrency, token quota, and context ceiling remain intact. All-package Go tests pass; diff lint reports zero issues. Full browser-suite rerun is recorded in the local QA ledger.
+- No schema migration, change to provider enforcement rules, production database mutation, deployment, or service restart is required by this fix.
