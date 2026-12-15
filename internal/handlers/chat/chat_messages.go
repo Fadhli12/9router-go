@@ -53,6 +53,11 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// comes off the name before the name is resolved against the aliases and
 	// the combos, and the intent it carries travels on the context.
 	modelName, suffixIntent := thinking.ParseSuffix(reqBody.Model)
+	// The suffix is a request override, not part of the model id: after this
+	// point routing, bypass detection, the budget target and audit fields read
+	// the clean id. Leaving the raw value in reqBody.Model let a later
+	// pre-resolution path see a name no combo is stored under.
+	reqBody.Model = modelName
 
 	if reqBody.Model == "" {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "missing model")
@@ -73,6 +78,12 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// can apply Claude-only rewrites (the MCP web-tool dedup) to a body that a
 	// later combo member may have left in another shape.
 	r = r.WithContext(translator.WithClientFormat(r.Context(), translator.ClientFormatClaude))
+	// An incomplete capability scan is refused before any cache, classifier or
+	// dispatch: a partial report could hide a late image and send it to a
+	// text-only seat.
+	if !validateRequestBoundary(w, body) {
+		return
+	}
 	if !h.enforceModelAccess(w, r, modelName) {
 		return
 	}
@@ -98,7 +109,12 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !enforceProviderPermission(w, r, modelInfo) {
+	// An explicit tier-auto selector's stored parent pool is only the entry
+	// name: the classifier and the selected child are gated on the providers
+	// they actually dial after selection. Gating the parent here would 403 a
+	// key that is allowed the child but not the parent's stored seats.
+	// Non-tier requests keep the eager gate, and the child is gated below.
+	if !h.tierAutoRequest(r.Context(), modelName) && !enforceProviderPermission(w, r, modelInfo) {
 		return
 	}
 
@@ -210,6 +226,19 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	// The parsed provider preferences ride ctx so the combo fallback loop
 	// can reapply the client's order after the operator's strategy ranked.
 	ctx = withProviderPreferences(ctx, prefs)
+	// Opt-in tier-auto selection: the child's strategy, timeout, prompt and
+	// rotation pool replace the parent selector's. Non-tier requests return
+	// unchanged; the parent combo name stays on the context for audit.
+	ctx, tierOut, tierErr := h.applyTierAutoRouting(ctx, prefs, modelName, modelInfo, body)
+	if tierErr != nil {
+		writeTierError(ctx, w, tierErr)
+		return
+	}
+	modelInfo = tierOut.Info
+	writeTierRoutingHeaders(w, tierOut.Decision)
+	if modelInfo.RoutingCombo != "" && !enforceProviderPermission(w, r, modelInfo) {
+		return
+	}
 	// Body-size input estimate for streams whose upstream ignores
 	// include_usage: the translator falls back to it in the terminal usage
 	// block so the client's meter still moves. Inline base64 media makes the
@@ -237,7 +266,19 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		var augmented []string
+		var comboStrategy string
+		var injected []string
+		if modelInfo.RoutingCombo != "" {
+			var tierCapErr error
+			augmented, comboStrategy, injected, tierCapErr = h.applyTierCapacityPolicy(ctx, modelInfo, modelInfo.ComboModels, modelInfo.Strategy, nil, requiredCaps)
+			if tierCapErr != nil {
+				writeTierCapacityError(ctx, w, tierCapErr)
+				return
+			}
+		} else {
+			augmented, comboStrategy, injected = h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		}
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -246,6 +287,22 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		augmented = filtered
+		if rejectTierFusion(w, modelInfo) {
+			return
+		}
+		// The child combo's budget is the one that governs a tier-auto turn;
+		// the parent is only the selector. Admission runs before the strategy
+		// branch so every combo shape is charged once and withheld at its
+		// ceiling, and a withheld turn degrades to the first member exactly as
+		// the non-combo request would have been served.
+		budgetCombo := tierRoutingCombo(ctx, modelName)
+		if !h.admitComboDispatch(ctx, budgetCombo) {
+			if rejectTierBudget(w, modelInfo) {
+				return
+			}
+			h.handleMessagesSingleModel(ctx, w, workingBody, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, translateResponse)
+			return
+		}
 		if modelInfo.Strategy == "fusion" {
 			bodyJSON, err := json.Marshal(workingBody)
 			if err != nil {
@@ -262,16 +319,6 @@ func (h *ChatHandler) HandleMessages(w http.ResponseWriter, r *http.Request) {
 		if cleaned, changed := h.stripLegacyMedia(workingBody, augmented); changed {
 			workingBody = cleaned
 		}
-		if h.comboBudgetExhausted(ctx, reqBody.Model) {
-			// Same admission gate as the Chat Completions path: the combo spent
-			// its ceiling, so it is withheld rather than reordered, and the
-			// first member serves the turn as a plain single-model request.
-			log.Info("combo", "budget ceiling reached, combo withheld", "combo", reqBody.Model)
-			h.recordComboBudgetCall(ctx, reqBody.Model)
-			h.handleMessagesSingleModel(ctx, w, workingBody, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, translateResponse)
-			return
-		}
-		h.recordComboBudgetCall(ctx, reqBody.Model)
 		h.handleMessagesComboFallback(ctx, w, workingBody, augmented, comboStrategy, reqBody.Stream, reqBody.Model, modelInfo.StickyLimit, injected...)
 		return
 	}

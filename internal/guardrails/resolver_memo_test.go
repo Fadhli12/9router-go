@@ -84,6 +84,83 @@ func TestResolveForRequestMemoizesPerTarget(t *testing.T) {
 	}
 }
 
+// TestResolveForRequestConcurrentFanout pins the fusion-panel contract: every
+// panel of one request shares the request context, so they share the resolve
+// memo. Concurrent resolutions must be race-free, and each target must keep its
+// own engine even while another panel resolves a different override.
+func TestResolveForRequestConcurrentFanout(t *testing.T) {
+	store := newCountingStore()
+	store.byScope["model/m-pii"] = []policy{{Config: `{"detectors":["pii"],"action":"mask"}`}}
+	store.byScope["model/m-injection"] = []policy{{Config: `{"detectors":["injection"],"action":"block"}`}}
+	store.byScope["apikey/k-secrets"] = []policy{{Config: `{"detectors":["secrets"],"action":"block"}`}}
+
+	exactly := func(e *Engine, group string) bool {
+		if e == nil || !e.Enabled() {
+			return false
+		}
+		for _, g := range []string{"pii", "injection", "secrets"} {
+			if e.runs(g) != (g == group) {
+				return false
+			}
+		}
+		return true
+	}
+
+	cases := []struct {
+		name   string
+		target Target
+		want   func(*Engine) bool
+	}{
+		{"model pii override", Target{Model: "m-pii"}, func(e *Engine) bool { return exactly(e, "pii") }},
+		{"model injection override", Target{Model: "m-injection"}, func(e *Engine) bool { return exactly(e, "injection") }},
+		{"api key secrets override", Target{APIKeyID: "k-secrets"}, func(e *Engine) bool { return exactly(e, "secrets") }},
+		// The most specific scope wins even while both are resolved
+		// concurrently: the apikey policy overrides the model one.
+		{"apikey overrides model", Target{Model: "m-pii", APIKeyID: "k-secrets"}, func(e *Engine) bool { return exactly(e, "secrets") }},
+		{"no policy", Target{Model: "m-none"}, func(e *Engine) bool { return e == nil }},
+	}
+
+	ctx := WithResolveMemo(context.Background())
+	const goroutines = 64
+	var wg sync.WaitGroup
+	failures := make(chan string, goroutines)
+	for g := 0; g < goroutines; g++ {
+		c := cases[g%len(cases)]
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 100; i++ {
+				engine, err := ResolveForRequest(ctx, store, c.target)
+				if err != nil {
+					failures <- c.name + ": " + err.Error()
+					return
+				}
+				if !c.want(engine) {
+					failures <- c.name + ": wrong engine for target"
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(failures)
+	for msg := range failures {
+		t.Error(msg)
+	}
+
+	// Every target the fanout touched is memoized: a later resolution must not
+	// query the store again.
+	before := store.total()
+	for _, c := range cases {
+		if _, err := ResolveForRequest(ctx, store, c.target); err != nil {
+			t.Fatalf("%s: memoized resolve: %v", c.name, err)
+		}
+	}
+	if after := store.total(); after != before {
+		t.Errorf("memoized targets queried again after the fanout: %d new calls, want 0", after-before)
+	}
+}
+
 // TestResolveForRequestMemoizesNilEngine proves the no-policy case is also
 // memoized: without it, every failover attempt of every request re-runs the
 // whole scope chain even when no policy exists anywhere.

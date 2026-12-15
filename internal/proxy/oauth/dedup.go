@@ -73,12 +73,13 @@ func CopyTokenResult(result *TokenResult) *TokenResult {
 		return nil
 	}
 	return &TokenResult{
-		AccessToken:  result.AccessToken,
-		RefreshToken: result.RefreshToken,
-		ExpiresIn:    result.ExpiresIn,
-		Scope:        result.Scope,
-		ProjectID:    result.ProjectID,
-		APIKey:       result.APIKey,
+		AccessToken:   result.AccessToken,
+		RefreshToken:  result.RefreshToken,
+		ExpiresIn:     result.ExpiresIn,
+		Scope:         result.Scope,
+		ProjectID:     result.ProjectID,
+		APIKey:        result.APIKey,
+		RetainedToken: result.RetainedToken,
 	}
 }
 

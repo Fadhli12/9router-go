@@ -99,6 +99,11 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	// comes off the name before the name is resolved against the aliases and
 	// the combos, and the intent it carries travels on the context.
 	modelName, suffixIntent := thinking.ParseSuffix(reqBody.Model)
+	// The suffix is a request override, not part of the model id: after this
+	// point routing, bypass detection, the budget target and audit fields read
+	// the clean id. Leaving the raw value in reqBody.Model let a later
+	// pre-resolution path see a name no combo is stored under.
+	reqBody.Model = modelName
 
 	if reqBody.Model == "" {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "missing model")
@@ -112,7 +117,19 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	// Same holders as the chat path: one settings row read, one model
 	// resolution, and one jailbreak lookup per request — installed on the
 	// request context so the gate sees them.
-	r = r.WithContext(withRequestMemos(r.Context()))
+	// The session id has to be on the context before tier selection: the
+	// tier-auto pin is keyed by it, and installing it only in
+	// newResponsesContext (after selection) let distinct client sessions with
+	// the same first prompt share one pin. The body stays the client's
+	// Responses format here and the bridge is still built later, so explicit
+	// reasoning intent is read from the pre-bridge body.
+	r = r.WithContext(handlerutil.WithSessionID(withRequestMemos(r.Context()), handlerutil.ExtractSessionID(r)))
+	// An incomplete capability scan is refused before any cache, classifier or
+	// dispatch: a partial report could hide a late image and send it to a
+	// text-only seat.
+	if !validateRequestBoundary(w, body) {
+		return
+	}
 	if !h.enforceModelAccess(w, r, modelName) {
 		return
 	}
@@ -122,6 +139,19 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	// Tier selection happens BEFORE the Responses bridge is built: the bridge
+	// decides native-vs-translate from the model that will actually serve, so
+	// choosing a child after it would leave a heterogeneous parent on the
+	// parent's first member's wire.
+	routeCtx, tierOut, tierErr := h.applyTierAutoRouting(r.Context(), prefs, modelName, modelInfo, body)
+	if tierErr != nil {
+		writeTierError(r.Context(), w, tierErr)
+		return
+	}
+	r = r.WithContext(routeCtx)
+	modelInfo = tierOut.Info
+	writeTierRoutingHeaders(w, tierOut.Decision)
 
 	if !enforceProviderPermission(w, r, modelInfo) {
 		return
@@ -185,7 +215,19 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 	requiredCaps := DetectRequiredCapabilities(body)
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		var augmented []string
+		var comboStrategy string
+		var injected []string
+		if modelInfo.RoutingCombo != "" {
+			var tierCapErr error
+			augmented, comboStrategy, injected, tierCapErr = h.applyTierCapacityPolicy(ctx, modelInfo, modelInfo.ComboModels, modelInfo.Strategy, nil, requiredCaps)
+			if tierCapErr != nil {
+				writeTierCapacityError(ctx, w, tierCapErr)
+				return
+			}
+		} else {
+			augmented, comboStrategy, injected = h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		}
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -194,6 +236,22 @@ func (h *ChatHandler) HandleResponses(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		augmented = filtered
+		if rejectTierFusion(w, modelInfo) {
+			return
+		}
+		// The child combo's budget is the one that governs a tier-auto turn;
+		// the parent is only the selector. Admission runs before the strategy
+		// branch so every combo shape is charged once and withheld at its
+		// ceiling, and a withheld turn degrades to the first member exactly as
+		// the non-combo request would have been served.
+		budgetCombo := tierRoutingCombo(ctx, modelName)
+		if !h.admitComboDispatch(ctx, budgetCombo) {
+			if rejectTierBudget(w, modelInfo) {
+				return
+			}
+			h.handleResponsesSingleModel(ctx, w, workingBody, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream)
+			return
+		}
 		if modelInfo.Strategy == "fusion" {
 			bodyJSON, err := json.Marshal(workingBody)
 			if err != nil {

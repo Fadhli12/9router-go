@@ -259,6 +259,13 @@ func (h *DashboardHandler) refreshUsageCredentials(ctx context.Context, conn *mo
 	if err != nil {
 		return nil, fmt.Errorf("refresh %s credentials: %w", conn.Provider, err)
 	}
+	if result != nil && result.RetainedToken {
+		// Fail-soft: the refresher handed back the stored token with no
+		// expiry. Nothing was minted, so persist nothing and let the caller
+		// read with the credential already on the row.
+		log.Info("usage", "oauth refresh retained current token", "provider", conn.Provider, "conn", conn.ID)
+		return nil, nil
+	}
 	if result == nil || result.AccessToken == "" {
 		return nil, nil
 	}
@@ -266,8 +273,13 @@ func (h *DashboardHandler) refreshUsageCredentials(ctx context.Context, conn *mo
 	return result, nil
 }
 
-// persistUsageTokens stores the refreshed token material back on the row.
+// persistUsageTokens stores the refreshed token material back on the row. A
+// retained-token result is refused here too: it is a shared generic persist,
+// and the old credential must not be rewritten as a fresh rotation.
 func (h *DashboardHandler) persistUsageTokens(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, result *oauth.TokenResult) {
+	if result == nil || result.RetainedToken {
+		return
+	}
 	// Kiro writes its OAuth token into both fields on login (HandleKiroAPIKey,
 	// HandleKiroImport), so apiKey mirrors accessToken there. Rotating only
 	// accessToken would leave the stale copy in place for every reader that takes

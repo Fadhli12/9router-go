@@ -34,8 +34,12 @@ func (h *ChatHandler) prepareInboundThinking(ctx context.Context, provider, mode
 	// The operator override is read once and reused below: the fast path
 	// needs it to know whether the body has to be decoded at all.
 	mode := h.providerThinkingMode(ctx, provider)
+	// A tier-auto answer policy is also a reason to decode: its intent is
+	// resolved against this attempt's provider/model, and the fast path would
+	// otherwise return before it is ever read.
+	_, hasTierReasoning := tierAutoReasoningFrom(ctx)
 	if !needsWire && len(providers.ModelStrip(provider, model)) == 0 &&
-		mode == "" && suffixIntent == nil && !thinking.BodyMentionsThinking(body) {
+		mode == "" && suffixIntent == nil && !hasTierReasoning && !thinking.BodyMentionsThinking(body) {
 		return body, wireModel, nil
 	}
 	var m map[string]any
@@ -49,6 +53,20 @@ func (h *ChatHandler) prepareInboundThinking(ctx context.Context, provider, mode
 	intent := suffixIntent
 	if intent == nil {
 		intent = thinking.CaptureThinking(m)
+	}
+	// The answer policy is added after the tier was selected and after the
+	// client's own intent was captured: an explicit body dialect or suffix
+	// always wins, and a body carrying any reasoning key at all is left alone.
+	if auto := resolveTierAutoReasoningIntent(ctx, provider, wireModel, body, intent, needsWire, mode); auto != nil {
+		intent = auto
+		// The Claude-native lane skips the outbound thinking pass, so the
+		// automatic intent has to be materialised here, in the Claude dialect,
+		// or it would never reach the wire.
+		if claudeClient {
+			if _, applied := thinking.Apply(m, "claude", provider, wireModel, auto); applied {
+				changed = true
+			}
+		}
 	}
 	if thinking.NormalizeThinkingConfig(m) {
 		changed = true

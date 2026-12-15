@@ -127,6 +127,21 @@ func TestLooksLikeAccountSuspension_NotAVerdict(t *testing.T) {
 			text:   `{"error":{"code":403,"message":"Permission denied on resource project.","status":"PERMISSION_DENIED"}}`,
 		},
 		{
+			name:   "temporary maintenance is not an account suspension",
+			status: http.StatusForbidden,
+			text:   "Service temporarily suspended for maintenance. Please retry.",
+		},
+		{
+			name:   "a temporarily suspended credential is not a suspended account",
+			status: http.StatusForbidden,
+			text:   "Your API key is temporarily suspended while we rotate credentials.",
+		},
+		{
+			name:   "negated kiro user id suspension",
+			status: http.StatusForbidden,
+			text:   "Your User ID is not temporarily suspended.",
+		},
+		{
 			name:   "model not found",
 			status: http.StatusNotFound,
 			text:   "The model `gpt-9` does not exist or you do not have access to it.",

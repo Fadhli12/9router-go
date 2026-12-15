@@ -30,8 +30,17 @@ func TestHashRequestDeterministic(t *testing.T) {
 }
 
 func TestHashRequestIgnoresIrrelevantFields(t *testing.T) {
-	a := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":true,"user":"x"}`)
-	b := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":false,"user":"y"}`)
+	// stream selects the transport and api_key is a credential: neither can
+	// change the model's answer, so folding one into the key would only split
+	// the cache (and put a secret in the digest).
+	//
+	// user and metadata are NOT in this set any more. The old hash ignored
+	// them, but a provider may read them for personalization, routing or tenant
+	// policy, and a wrong hit replays another caller's answer. The contract
+	// changed from "caller identity is ignored" to "only structural
+	// non-answer fields are ignored"; the semantic test pins the new one.
+	a := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":true,"api_key":"sk-a"}`)
+	b := []byte(`{"messages":[{"role":"user","content":"hi"}],"stream":false,"api_key":"sk-b"}`)
 	ka, _ := HashRequest("m", a, nil)
 	kb, _ := HashRequest("m", b, nil)
 	if ka != kb {
@@ -64,6 +73,138 @@ func TestHashRequestDistinguishesRelevantFields(t *testing.T) {
 	otherModel, _ := HashRequest("other", []byte(base), nil)
 	if otherModel == baseKey {
 		t.Error("the model name does not affect the key")
+	}
+}
+
+// Every field below changes what the model answers, so two requests that
+// differ in one must never share a cache entry: the exact layer would replay
+// the first answer to the second request without reaching a provider.
+func TestHashRequestDistinguishesAnswerSemanticFields(t *testing.T) {
+	const prefix = `{"messages":[{"role":"user","content":"hi"}]`
+	base, ok := HashRequest("m", []byte(prefix+`}`), nil)
+	if !ok {
+		t.Fatal("HashRequest() = false for the base body")
+	}
+	tests := []struct {
+		name string
+		a    string
+		b    string
+	}{
+		{"reasoning_effort", `,"reasoning_effort":"low"`, `,"reasoning_effort":"high"`},
+		{"reasoning", `,"reasoning":{"effort":"low"}`, `,"reasoning":{"effort":"high"}`},
+		{"thinking", `,"thinking":{"type":"enabled","budget_tokens":1024}`, `,"thinking":{"type":"enabled","budget_tokens":2048}`},
+		{"tool_choice", `,"tool_choice":"auto"`, `,"tool_choice":{"type":"function","function":{"name":"lookup"}}`},
+		{"response_format", `,"response_format":{"type":"json_object"}`, `,"response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}}`},
+		{"stop", `,"stop":["\n"]`, `,"stop":["END"]`},
+		{"seed", `,"seed":1`, `,"seed":2`},
+		// Conservative inclusion: a provider may read user or metadata for
+		// personalization, routing or tenant policy. The old hash ignored both;
+		// a cache hit across different callers would then replay an answer that
+		// was not theirs.
+		{"user", `,"user":"alice"`, `,"user":"bob"`},
+		{"metadata", `,"metadata":{"tenant":"a"}`, `,"metadata":{"tenant":"b"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ka, ok := HashRequest("m", []byte(prefix+tt.a+`}`), nil)
+			if !ok {
+				t.Fatalf("%s first variant was not hashable", tt.name)
+			}
+			kb, ok := HashRequest("m", []byte(prefix+tt.b+`}`), nil)
+			if !ok {
+				t.Fatalf("%s second variant was not hashable", tt.name)
+			}
+			if ka == kb {
+				t.Errorf("%s values share a cache key", tt.name)
+			}
+			if ka == base || kb == base {
+				t.Errorf("%s does not affect the key", tt.name)
+			}
+		})
+	}
+}
+
+// Identical request bytes must hash to one key and hit the entry that key
+// stored, even when the body carries the fields the old hash ignored.
+func TestHashRequestIdenticalBytesCacheHit(t *testing.T) {
+	body := []byte(`{"messages":[{"role":"user","content":"hi"}],` +
+		`"reasoning_effort":"high",` +
+		`"tool_choice":{"type":"function","function":{"name":"lookup"}},` +
+		`"response_format":{"type":"json_schema","json_schema":{"name":"out","schema":{"type":"object"}}}}`)
+	first, ok := HashRequest("m", body, nil)
+	if !ok {
+		t.Fatal("HashRequest() = false, want ok")
+	}
+	c := New(10, time.Minute)
+	c.Set(first, "m", "application/json", 200, []byte("answer"), false)
+
+	second, ok := HashRequest("m", body, nil)
+	if !ok {
+		t.Fatal("HashRequest() = false on the repeat, want ok")
+	}
+	entry, hit := c.Get(second)
+	if !hit {
+		t.Fatal("identical request bytes missed the cache entry they stored")
+	}
+	if string(entry.Body) != "answer" {
+		t.Errorf("Body = %q, want answer", entry.Body)
+	}
+}
+
+// Top-level member order is not semantic: the same object written two ways is
+// the same request and must share one key. Nested order is still raw bytes.
+func TestHashRequestTopLevelOrderIndependent(t *testing.T) {
+	a := []byte(`{"messages":[{"role":"user","content":"hi"}],"temperature":0.2,"tool_choice":"auto"}`)
+	b := []byte(`{"tool_choice":"auto","temperature":0.2,"messages":[{"role":"user","content":"hi"}]}`)
+	ka, oka := HashRequest("m", a, nil)
+	kb, okb := HashRequest("m", b, nil)
+	if !oka || !okb {
+		t.Fatalf("HashRequest() = %v/%v, want ok/ok", oka, okb)
+	}
+	if ka != kb {
+		t.Error("reordering top-level members changed the key")
+	}
+}
+
+// A body member named "steer" must not serialize like the external steer
+// argument. Under the old separator-joined framing both became
+// "steer\0<value>\0", so this pair produced one key.
+func TestHashRequestSeparatesBodySteerMemberFromSteerArgument(t *testing.T) {
+	plain := []byte(`{"messages":[{"role":"user","content":"hi"}]}`)
+	steer := []byte(`{"ignore":["deepseek"]}`)
+	withMember := []byte(`{"messages":[{"role":"user","content":"hi"}],"steer":{"ignore":["deepseek"]}}`)
+
+	memberKey, ok := HashRequest("m", withMember, nil)
+	if !ok {
+		t.Fatal("HashRequest() with a body steer member = false, want ok")
+	}
+	steerKey, ok := HashRequest("m", plain, steer)
+	if !ok {
+		t.Fatal("HashRequest() with an external steer = false, want ok")
+	}
+	if memberKey == steerKey {
+		t.Error(`a body {"steer":S} and an external steer S share one key`)
+	}
+}
+
+// Only io.EOF after the closing brace is a clean end. PeekKind reported 0 for
+// EOF and for a decode error alike, so a malformed trailer looked valid.
+func TestHashRequestRejectsTrailingData(t *testing.T) {
+	const valid = `{"messages":[{"role":"user","content":"hi"}]}`
+	cases := map[string]string{
+		"trailing comma": valid + `,`,
+		"trailing colon": valid + `:`,
+		"garbage":        valid + `garbage`,
+		"second value":   valid + `{"messages":[{"role":"user","content":"hi"}]}`,
+	}
+	for name, body := range cases {
+		if _, ok := HashRequest("m", []byte(body), nil); ok {
+			t.Errorf("HashRequest(%s) = true, want false", name)
+		}
+	}
+	// Trailing whitespace is not trailing data.
+	if _, ok := HashRequest("m", []byte(valid+"\n\t "), nil); !ok {
+		t.Error("HashRequest() with trailing whitespace = false, want ok")
 	}
 }
 

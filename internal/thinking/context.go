@@ -2,6 +2,37 @@ package thinking
 
 import "context"
 
+type classifierScopeKey struct{}
+
+// WithClassifierScope marks ctx as an internal classifier sub-call.
+//
+// Inside the scope every reasoning input that belongs to the caller is masked:
+// the "(level)" suffix intent and the operator's providerThinking overrides
+// read as absent, so the classifier runs on its own fixed contract instead of
+// inheriting the answer's reasoning configuration. A reasoning intent the
+// answer path sets later is not affected: the marker only wraps the classifier
+// context, and reads outside it still see the caller's intent.
+//
+// The marker is additive and keeps the rest of the context intact (deadline,
+// authentication, rate-limit reservation, budget state, guardrail policy). It
+// never detaches the sub-call from the caller's cancellation or authority.
+func WithClassifierScope(ctx context.Context) context.Context {
+	if ctx == nil {
+		return nil
+	}
+	return context.WithValue(ctx, classifierScopeKey{}, true)
+}
+
+// InClassifierScope reports whether ctx belongs to an internal classifier
+// sub-call.
+func InClassifierScope(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	scoped, _ := ctx.Value(classifierScopeKey{}).(bool)
+	return scoped
+}
+
 type suffixIntentKey struct{}
 
 // WithSuffixIntent carries the reasoning intent a "(level)" model suffix
@@ -23,7 +54,7 @@ func WithSuffixIntent(ctx context.Context, intent *Intent) context.Context {
 // SuffixIntentFromContext returns the intent a "(level)" model suffix
 // expressed, or nil when the model name carried none.
 func SuffixIntentFromContext(ctx context.Context) *Intent {
-	if ctx == nil {
+	if ctx == nil || InClassifierScope(ctx) {
 		return nil
 	}
 	intent, _ := ctx.Value(suffixIntentKey{}).(*Intent)
@@ -55,6 +86,12 @@ func WithProviderThinkingModes(ctx context.Context, modes map[string]string) con
 func ProviderThinkingMode(ctx context.Context, provider string) (string, bool) {
 	if ctx == nil {
 		return "", false
+	}
+	// A classifier sub-call has its own fixed reasoning contract: the
+	// operator's answer override is masked, reported as a present-but-empty
+	// snapshot so the caller does not fall back to reading the settings row.
+	if InClassifierScope(ctx) {
+		return "", true
 	}
 	modes, ok := ctx.Value(providerThinkingKey{}).(map[string]string)
 	if !ok {

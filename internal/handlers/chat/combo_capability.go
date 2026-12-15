@@ -138,6 +138,10 @@ func contentHasText(content jsontext.Value) bool {
 // vision model; that history is stripped or placeholdered downstream.
 // "tools" is request-wide because it lives in the top-level tools array.
 //
+// An incomplete bounded scan is reported by detectRequiredCapabilities and
+// validateCapabilityScan; this legacy entry point keeps the partial map for
+// callers that do not route. Routing callers must validate first.
+//
 // Port of upstream detectRequiredCapabilities (open-sse/services/combo.js).
 func DetectRequiredCapabilities(body []byte) map[string]bool {
 	var m map[string]any
@@ -151,18 +155,53 @@ func DetectRequiredCapabilities(body []byte) map[string]bool {
 // already-decoded body. It only reads the map, so the request path can share
 // its single decode instead of paying a second one here (body_decode.go).
 func DetectRequiredCapabilitiesMap(m map[string]any) map[string]bool {
+	required, _ := detectRequiredCapabilitiesMap(m)
+	return required
+}
+
+// validateCapabilityScan reports whether the bounded structural scan proved
+// the request complete. It returns a *CapabilityScanIncompleteError when the
+// depth cap or node budget was exhausted; callers that select a model or
+// dispatch MUST call it first and answer HTTP 400 on error. A malformed body
+// is not this check's concern (it returns nil) because the request parser
+// rejects it later.
+func validateCapabilityScan(body []byte) error {
+	_, err := detectRequiredCapabilities(body)
+	return err
+}
+
+// detectRequiredCapabilities is DetectRequiredCapabilities plus the bounded
+// walk's verdict. State is local to the call: no global scan state.
+func detectRequiredCapabilities(body []byte) (map[string]bool, error) {
+	var m map[string]any
+	if err := json.Unmarshal(body, &m); err != nil {
+		return map[string]bool{}, nil
+	}
+	return detectRequiredCapabilitiesMap(m)
+}
+
+// detectRequiredCapabilitiesMap is the bounded structural scan over an
+// already-decoded body. Routing callers must inspect its error (see
+// validateCapabilityScan); DetectRequiredCapabilitiesMap discards it for the
+// legacy entry point.
+func detectRequiredCapabilitiesMap(m map[string]any) (map[string]bool, error) {
 	required := make(map[string]bool)
 	if m == nil {
-		return required
+		return required, nil
 	}
 
 	// OpenAI / Claude / Hermes / Ollama.
 	for _, msg := range trailingUserItems(m["messages"]) {
-		scanMessage(msg, required)
+		if err := scanMessageChecked(msg, required); err != nil {
+			return required, err
+		}
 	}
-	// Responses API.
+	// Responses API: message items carry content, while function_call_output
+	// items carry their payload under output. scanMessage walks both.
 	for _, item := range trailingUserItems(m["input"]) {
-		scanContentBlocks(itemContent(item), required)
+		if err := scanMessageChecked(item, required); err != nil {
+			return required, err
+		}
 	}
 	// Gemini / Antigravity.
 	contents, _ := m["contents"].([]any)
@@ -172,7 +211,9 @@ func DetectRequiredCapabilitiesMap(m map[string]any) map[string]bool {
 		}
 	}
 	for _, c := range trailingUserItems(contents) {
-		scanContentBlocks(itemParts(c), required)
+		if err := scanContentBlocksChecked(itemParts(c), required); err != nil {
+			return required, err
+		}
 	}
 
 	if tools, ok := m["tools"].([]any); ok {
@@ -198,7 +239,7 @@ func DetectRequiredCapabilitiesMap(m map[string]any) map[string]bool {
 		}
 	}
 
-	return required
+	return required, nil
 }
 
 // isAssistantRole reports whether a message is a model turn, which ends the
@@ -237,13 +278,102 @@ func itemParts(item any) any {
 	return nil
 }
 
-// scanMessage checks one message for capability requirements, covering the
-// shapes that carry media outside the standard content array.
-func scanMessage(msg any, required map[string]bool) {
-	m, ok := msg.(map[string]any)
-	if !ok {
+// Bounds for the structural media walk. A request body is client-supplied, so
+// recursion through nested tool-output containers must be bounded: a
+// pathological payload can nest content arrays arbitrarily deep or fan out
+// into thousands of blocks. The depth cap is generous for the protocol's real
+// nesting (block -> tool_result -> block -> ...) and the node budget caps total
+// work per top-level scan. Exhausting either is reported, never silently
+// treated as "no media": an incomplete scan cannot prove the request is text.
+const (
+	mediaScanMaxDepth = 8
+	mediaScanMaxNodes = 1024
+)
+
+// Reasons a bounded scan stopped before proving the payload complete.
+const (
+	scanIncompleteDepth = "depth"
+	scanIncompleteNodes = "nodes"
+)
+
+// CapabilityScanIncompleteError is the typed refusal for a payload the bounded
+// structural walk could not finish. Callers that route or dispatch must refuse
+// the request (HTTP 400) instead of treating the partial result as complete.
+type CapabilityScanIncompleteError struct {
+	Reason string
+}
+
+func (e *CapabilityScanIncompleteError) Error() string {
+	switch e.Reason {
+	case scanIncompleteDepth:
+		return "capability scan incomplete: maximum structural depth exceeded"
+	case scanIncompleteNodes:
+		return "capability scan incomplete: structural node budget exhausted"
+	default:
+		return "capability scan incomplete"
+	}
+}
+
+// mediaScan is one bounded walk over a message's structural media carriers.
+// It recurses only through recognized container fields (content, output,
+// parts) and never parses a plain string as JSON, so tool text that merely
+// quotes a data URI stays text.
+type mediaScan struct {
+	required         map[string]bool
+	nodes            int
+	incomplete       bool
+	incompleteReason string
+}
+
+// markIncomplete records the first reason the walk could not finish.
+func (s *mediaScan) markIncomplete(reason string) {
+	if s.incomplete {
 		return
 	}
+	s.incomplete = true
+	s.incompleteReason = reason
+}
+
+// scanError reports the typed refusal when the walk was incomplete.
+func (s *mediaScan) scanError() error {
+	if s == nil || !s.incomplete {
+		return nil
+	}
+	return &CapabilityScanIncompleteError{Reason: s.incompleteReason}
+}
+
+// visit charges one node against the budget and enforces the depth cap.
+func (s *mediaScan) visit(depth int) bool {
+	if s == nil || s.incomplete {
+		return false
+	}
+	if depth > mediaScanMaxDepth {
+		s.markIncomplete(scanIncompleteDepth)
+		return false
+	}
+	if s.nodes >= mediaScanMaxNodes {
+		s.markIncomplete(scanIncompleteNodes)
+		return false
+	}
+	s.nodes++
+	return true
+}
+
+// scanMessage checks one message for capability requirements, covering the
+// shapes that carry media outside the standard content array. It discards an
+// incomplete-scan error; routing callers use scanMessageChecked or
+// validateCapabilityScan instead.
+func scanMessage(msg any, required map[string]bool) {
+	_ = scanMessageChecked(msg, required)
+}
+
+// scanMessageChecked is scanMessage with the bounded-walk verdict.
+func scanMessageChecked(msg any, required map[string]bool) error {
+	m, ok := msg.(map[string]any)
+	if !ok {
+		return nil
+	}
+	s := &mediaScan{required: required}
 
 	// Ollama / Hermes images array.
 	if images, ok := m["images"].([]any); ok && len(images) > 0 {
@@ -281,92 +411,193 @@ func scanMessage(msg any, required map[string]bool) {
 		required["audioInput"] = true
 	}
 
-	scanContentBlocks(m["content"], required)
-
-	// Data URIs embedded in plain string content.
-	if s, ok := m["content"].(string); ok {
-		switch {
-		case strings.Contains(s, "data:image/"):
-			required["vision"] = true
-		case strings.Contains(s, "data:audio/"):
-			required["audioInput"] = true
-		case strings.Contains(s, "data:application/pdf"):
-			required["pdf"] = true
-		}
-	}
+	// Walk the structural carriers. Plain string content is text on every
+	// role and is never searched for a data URI: a message that quotes one is
+	// prose, not media. Media counts only when a protocol-defined block or
+	// attachment declares it.
+	s.block(m, 0)
+	return s.scanError()
 }
 
-// scanContentBlocks walks a content array.
-func scanContentBlocks(content any, required map[string]bool) {
-	blocks, ok := content.([]any)
-	if !ok {
-		return
-	}
-	for _, b := range blocks {
-		scanContentBlock(b, required)
-	}
-}
-
-// scanContentBlock checks a single content block for capability requirements.
-func scanContentBlock(block any, required map[string]bool) {
-	b, ok := block.(map[string]any)
-	if !ok {
+// block checks one structural node and recurses into the containers the
+// protocols define for nested content.
+func (s *mediaScan) block(raw any, depth int) {
+	b, ok := raw.(map[string]any)
+	if !ok || !s.visit(depth) {
 		return
 	}
 	typ, _ := b["type"].(string)
 	switch typ {
 	case "image_url", "image", "input_image":
-		required["vision"] = true
+		s.required["vision"] = true
 	case "input_audio", "audio_url", "audio":
-		required["audioInput"] = true
+		s.required["audioInput"] = true
 	case "input_video", "video_url", "video":
-		required["videoInput"] = true
+		s.required["videoInput"] = true
 	case "file", "document", "input_file":
-		// Infer the modality from an embedded mime when available; fall back
-		// to pdf for a generic file.
-		if mime := fileBlockMime(b); mime != "" {
-			addByMime(required, mime)
-		} else {
-			required["pdf"] = true
+		// Infer the modality from every embedded mime; fall back to pdf only
+		// when no carrier states one.
+		mimes := fileBlockMimes(b)
+		if len(mimes) == 0 {
+			s.required["pdf"] = true
+		}
+		for _, mime := range mimes {
+			addByMime(s.required, mime)
 		}
 	}
 
 	// Gemini parts carry a mime on inlineData / fileData.
 	if inner, ok := b["inlineData"].(map[string]any); ok {
-		addByMime(required, stringOf(inner, "mimeType"))
+		addByMime(s.required, stringOf(inner, "mimeType"))
 	}
 	if inner, ok := b["fileData"].(map[string]any); ok {
-		addByMime(required, stringOf(inner, "mimeType"))
+		addByMime(s.required, stringOf(inner, "mimeType"))
+	}
+
+	// Recognized containers only: Anthropic tool_result.content, Responses
+	// function_call_output.output, and message/part arrays. A string payload
+	// is text and is never parsed as JSON here.
+	s.blocks(b["content"], depth+1)
+	s.blocks(b["output"], depth+1)
+	s.blocks(b["parts"], depth+1)
+}
+
+// blocks walks a content array (or one block object) within the same budget.
+func (s *mediaScan) blocks(content any, depth int) {
+	if s == nil || s.incomplete {
+		return
+	}
+	if depth > mediaScanMaxDepth {
+		switch v := content.(type) {
+		case []any:
+			if len(v) > 0 {
+				s.markIncomplete(scanIncompleteDepth)
+			}
+		case map[string]any:
+			s.markIncomplete(scanIncompleteDepth)
+		}
+		return
+	}
+	switch v := content.(type) {
+	case []any:
+		for _, item := range v {
+			if s.incomplete {
+				return
+			}
+			if s.nodes >= mediaScanMaxNodes {
+				s.markIncomplete(scanIncompleteNodes)
+				return
+			}
+			s.block(item, depth)
+		}
+	case map[string]any:
+		s.block(v, depth)
 	}
 }
 
-// fileBlockMime digs a mime type out of the several shapes a file block uses
-// to carry its payload.
-func fileBlockMime(b map[string]any) string {
-	if ia, ok := b["input_audio"].(map[string]any); ok {
-		if format := stringOf(ia, "format"); format != "" {
-			return "audio/" + format
+// scanContentBlocks walks a content array with a fresh bounded scan. It
+// discards an incomplete-scan error; routing callers use
+// scanContentBlocksChecked or validateCapabilityScan instead.
+func scanContentBlocks(content any, required map[string]bool) {
+	_ = scanContentBlocksChecked(content, required)
+}
+
+// scanContentBlocksChecked is scanContentBlocks with the bounded-walk verdict.
+func scanContentBlocksChecked(content any, required map[string]bool) error {
+	s := &mediaScan{required: required}
+	s.blocks(content, 0)
+	return s.scanError()
+}
+
+// fileBlockMimes returns every mime a file block states across its payload
+// carriers. One block can carry several (a top-level file_data plus a nested
+// file.file_data), and different translators read different ones, so no single
+// carrier is globally authoritative: the union keeps every modality any reader
+// could serve. Each carrier is decided on its own, so one carrier's URI cannot
+// suppress another carrier's metadata.
+func fileBlockMimes(b map[string]any) []string {
+	var mimes []string
+	add := func(carrier map[string]any) {
+		for _, mime := range carrierMimes(carrier) {
+			mimes = appendMime(mimes, mime)
 		}
 	}
-	if file, ok := b["file"].(map[string]any); ok {
-		if data := stringOf(file, "file_data"); data != "" {
-			return dataURIMime(data)
+	add(b)
+	add(nestedMap(b, "file"))
+	add(nestedMap(b, "source"))
+	if ia := nestedMap(b, "input_audio"); ia != nil {
+		if own := carrierMimes(ia); len(own) > 0 {
+			for _, mime := range own {
+				mimes = appendMime(mimes, mime)
+			}
+		} else if format := stringOf(ia, "format"); format != "" {
+			mimes = appendMime(mimes, "audio/"+format)
 		}
 	}
-	if source, ok := b["source"].(map[string]any); ok {
-		if mime := stringOf(source, "media_type"); mime != "" {
-			return mime
-		}
-		if data := stringOf(source, "data"); data != "" {
-			return dataURIMime(data)
+	return mimes
+}
+
+// carrierMimes returns every mime one payload carrier states. A carrier
+// carrying data URIs reports all of them (file_data and data can disagree).
+// Declared metadata is used only when the carrier owns a raw payload or a
+// reference: a container that merely declares a mime about a nested object must
+// not arm that modality for itself.
+func carrierMimes(m map[string]any) []string {
+	if m == nil {
+		return nil
+	}
+	var mimes []string
+	for _, key := range []string{"file_data", "file_url", "data"} {
+		if data := stringOf(m, key); data != "" {
+			mimes = appendMime(mimes, dataURIMime(data))
 		}
 	}
-	return ""
+	if len(mimes) > 0 {
+		return mimes
+	}
+	if !carrierOwnsPayload(m) {
+		return nil
+	}
+	for _, key := range []string{"mime_type", "media_type", "contentType"} {
+		if mime := stringOf(m, key); mime != "" {
+			return []string{mime}
+		}
+	}
+	return nil
+}
+
+// carrierOwnsPayload reports whether m carries its own payload bytes or a
+// reference, rather than only declaring metadata about a nested object.
+func carrierOwnsPayload(m map[string]any) bool {
+	for _, key := range []string{"file_data", "file_url", "data", "file_id", "url"} {
+		if stringOf(m, key) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// nestedMap returns m[key] when it is a JSON object, else nil.
+func nestedMap(m map[string]any, key string) map[string]any {
+	nested, _ := m[key].(map[string]any)
+	return nested
+}
+
+// appendMime adds a non-empty mime once, preserving discovery order.
+func appendMime(mimes []string, mime string) []string {
+	if mime == "" || slices.Contains(mimes, mime) {
+		return mimes
+	}
+	return append(mimes, mime)
 }
 
 // addByMime maps a mime type to its capability. An empty or unknown mime is
 // ignored so an unrelated content type does not pin the combo.
 func addByMime(required map[string]bool, mime string) {
+	mime = strings.ToLower(strings.TrimSpace(mime))
+	if base, _, ok := strings.Cut(mime, ";"); ok {
+		mime = strings.TrimSpace(base)
+	}
 	switch {
 	case mime == "":
 		return
@@ -392,7 +623,7 @@ func dataURIMime(url string) string {
 		return ""
 	}
 	mime, _, _ = strings.Cut(mime, ";")
-	return mime
+	return strings.ToLower(strings.TrimSpace(mime))
 }
 
 // firstString returns the first key that holds a string value.

@@ -115,12 +115,49 @@ type ChatHandler struct {
 	timeoutBenchMu sync.Mutex
 	timeoutBench   map[string]time.Time
 	// comboBudgetMu guards comboBudget, the per-combo call counter behind the
-	// BudgetCalls admission gate. See comboBudgetExhausted.
+	// BudgetCalls admission gate. See admitComboBudget.
 	comboBudgetMu sync.Mutex
 	comboBudget   map[string]*comboBudgetCounter
 	// SessionAffinity pins client sessions to upstream connection accounts.
 	sessionAffinityMu sync.Mutex
 	SessionAffinity   *SessionAffinityStore
+
+	// tierPin keeps a tool turn on the child and model that opened it. Keyed by
+	// session plus conversation fingerprint, bounded by TTL and entry count.
+	tierPinMu sync.Mutex
+	tierPin   map[string]tierPinEntry
+	// tierPinGeneration is the handler-wide monotonic source of pin entry
+	// generations, guarded by tierPinMu. It never resets when a key is evicted,
+	// so a reinserted key cannot hand a stale opening its old generation back.
+	tierPinGeneration uint64
+}
+
+// tierPinEntry is one conversation's tier selection for the active tool turn.
+type tierPinEntry struct {
+	Tier  tierName
+	Child string
+	Model string
+	// Reasoning is the automatic level requested when the turn opened. A
+	// continuation reuses it even if the combo's tierReasoning map changed
+	// mid-turn: the model that saw the tool call keeps the effort it planned
+	// under. Empty means the turn had no automatic reasoning.
+	Reasoning string
+	// ApprovedReasoning is the bounded ledger of assistant reasoning_content
+	// fingerprints this gateway already admitted on the pinned turn. Entries
+	// are SHA-256 prefixes, never the reasoning text: the pin map is
+	// process-wide state and must not retain user content. An empty ledger
+	// admits only the latest assistant turn, never older history.
+	ApprovedReasoning []string
+	// ConnectionID is the concrete provider connection that actually served
+	// the pinned model. It is part of the source identity an adaptive commit
+	// compares, so a decision made for one account cannot be applied to
+	// another.
+	ConnectionID string
+	// Generation is the in-memory version of this entry. A pending adaptive
+	// decision commits only when the pin still carries the generation it read,
+	// so a concurrent branch cannot resurrect a stale affinity.
+	Generation uint64
+	LastUsed   time.Time
 }
 
 // Type aliases for shared types

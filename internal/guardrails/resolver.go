@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // Target identifies what a request is headed for, used to pick the most
@@ -171,8 +172,29 @@ type resolveMemoKey struct{}
 // request, so one memo entry per distinct target collapses those to a single
 // resolution per request. A fresh request gets a fresh context, so a policy
 // the dashboard writes between requests is never served stale.
+//
+// One request can resolve from several goroutines at once: a fusion request
+// fans its panels out and every panel forwards through the same context. The
+// memo is therefore shared mutable state, and the mutex guards the map only.
+// Resolution itself runs outside the lock, so a slow policy query on one panel
+// never serializes the others; two panels racing on the same target may both
+// query and both store an equivalent result, which is harmless.
 type resolveMemo struct {
-	m map[Target]resolveResult
+	mu sync.Mutex
+	m  map[Target]resolveResult
+}
+
+func (r *resolveMemo) load(t Target) (resolveResult, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	res, ok := r.m[t]
+	return res, ok
+}
+
+func (r *resolveMemo) store(t Target, res resolveResult) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.m[t] = res
 }
 
 type resolveResult struct {
@@ -204,11 +226,11 @@ func ResolveForRequest(ctx context.Context, store PolicyStore, t Target) (*Engin
 	if !ok || memo == nil {
 		return resolve(store, t)
 	}
-	if res, ok := memo.m[t]; ok {
+	if res, ok := memo.load(t); ok {
 		return res.engine, res.err
 	}
 	engine, err := resolve(store, t)
-	memo.m[t] = resolveResult{engine: engine, err: err}
+	memo.store(t, resolveResult{engine: engine, err: err})
 	return engine, err
 }
 

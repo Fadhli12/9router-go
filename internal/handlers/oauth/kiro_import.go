@@ -75,8 +75,23 @@ func (h *OAuthHandler) HandleKiroImport(w http.ResponseWriter, r *http.Request) 
 		RefreshToken:         refreshToken,
 		ProviderSpecificData: psd,
 	})
-	if err != nil || result == nil || result.AccessToken == "" {
+	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadGateway, fmt.Sprintf("token validation failed: %v", err))
+		return
+	}
+	if result == nil {
+		handlerutil.WriteJSONError(w, http.StatusBadGateway, "token validation failed: no result")
+		return
+	}
+	if result.RetainedToken {
+		// Fail-soft kept the old token (there is none on an import) and minted
+		// nothing. Importing it would store an empty credential under a made-up
+		// expiry, so report the validation as unavailable instead.
+		handlerutil.WriteJSONError(w, http.StatusServiceUnavailable, "token validation unavailable: upstream refresh did not mint a token")
+		return
+	}
+	if result.AccessToken == "" {
+		handlerutil.WriteJSONError(w, http.StatusBadGateway, "token validation failed: empty access token")
 		return
 	}
 

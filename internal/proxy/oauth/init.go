@@ -62,8 +62,15 @@ func SyncMirroredAPIKey(existing map[string]any, provider, prevAccess, newAccess
 	}
 }
 
-// BuildConnectionUpdate builds a DB update map from a refresh result.
+// BuildConnectionUpdate builds a DB update map from a refresh result. A
+// retained-token result is the fail-soft contract, not a rotation: it carries
+// the old credential and no expiry, so it returns nil and callers that range
+// over the map write nothing. Callers must still check
+// TokenResult.RetainedToken before clearing a park or reporting success.
 func BuildConnectionUpdate(result *TokenResult) map[string]any {
+	if result == nil || result.RetainedToken {
+		return nil
+	}
 	m := map[string]any{
 		"accessToken": result.AccessToken,
 		"expiresAt":   time.Now().Add(time.Duration(result.ExpiresIn) * time.Second).Format(time.RFC3339),

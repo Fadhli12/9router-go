@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -93,5 +94,75 @@ func TestPerformBackupPrunesOldFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Fatalf("unrelated file should remain: %v", err)
+	}
+}
+
+// TestStartBackupWorkerDoesNotBackUpOnCancelledContext pins the shutdown
+// contract: a worker whose context is already cancelled must not run the
+// immediate first backup. It used to run unconditionally, so a worker that the
+// scheduler started late -- after the fx OnStop hook had cancelled it and
+// closed the database -- still called os.MkdirAll on the backup directory and
+// logged "scheduled backup failed" for the closed handle. That write is what
+// races t.TempDir's RemoveAll in the internal/app tests.
+func TestStartBackupWorkerDoesNotBackUpOnCancelledContext(t *testing.T) {
+	tmpDir := t.TempDir()
+	raw, err := OpenDatabase(filepath.Join(tmpDir, "source.sqlite"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer raw.Close()
+	repo := NewRepo(raw)
+	destDir := filepath.Join(tmpDir, "backups")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	errCh := make(chan error, 1)
+	done := repo.StartBackupWorker(ctx, destDir, 7, func(err error) { errCh <- err })
+
+	// Wait for the worker to exit instead of sleeping: once done is closed no
+	// backup can still be in flight, so the assertions below are deterministic.
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not exit for an already-cancelled context")
+	}
+
+	// A backup that ran would have reported its error before exiting.
+	select {
+	case err := <-errCh:
+		t.Fatalf("cancelled worker ran a backup: %v", err)
+	default:
+	}
+
+	entries, err := os.ReadDir(destDir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read backup dir: %v", err)
+	}
+	if len(entries) > 0 {
+		t.Fatalf("cancelled worker left %d entries in the backup dir", len(entries))
+	}
+}
+
+// TestStartBackupWorkerDoneClosesOnCancel pins the join contract: cancelling
+// the context must let a caller wait until the worker has exited, so it can
+// close the database or remove the backup directory without racing it.
+func TestStartBackupWorkerDoneClosesOnCancel(t *testing.T) {
+	tmpDir := t.TempDir()
+	raw, err := OpenDatabase(filepath.Join(tmpDir, "source.sqlite"))
+	if err != nil {
+		t.Fatalf("OpenDatabase: %v", err)
+	}
+	defer raw.Close()
+	repo := NewRepo(raw)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := repo.StartBackupWorker(ctx, filepath.Join(tmpDir, "backups"), 7, nil)
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not exit after its context was cancelled")
 	}
 }

@@ -119,6 +119,12 @@ func (u *freePiParkOnceUpstream) handler() http.Handler {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch {
 		case parkNow:
+			// Name the window: an unnamed 429 takes the 30s account-cooldown
+			// floor, which outlives this test's 3s wait and would fail turn 3
+			// on the park rather than on the pin. The test asserts that the
+			// pinned owner is re-selected once its park expires; 1s keeps the
+			// park real (written and enforced) while letting it expire.
+			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"code":"hourly_ceiling","message":"Our spare capacity is busy right now."}`)
 		case !owned:

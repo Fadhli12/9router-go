@@ -4,11 +4,13 @@ package integration
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	json "encoding/json/v2"
@@ -20,10 +22,25 @@ import (
 	"9router/proxy/internal/modelbreaker"
 )
 
-// testAPIKey is the client key seeded into every Env. The engine routes are
-// gated by middleware.RequireApiKey, which looks the key up in the apiKeys
-// table, so a runnable integration test must own one.
-const testAPIKey = "sk-integration-test-key"
+// testAPIKeyPrefix prefixes the client key seeded into every Env. The engine
+// routes are gated by middleware.RequireApiKey, which looks the key up in the
+// apiKeys table, so a runnable integration test must own one.
+//
+// The suffix is unique per Env on purpose. The auth cache is process-wide and
+// keyed by the key's lookup hash, not by the database, so two Envs seeded with
+// the same plaintext key share one cached *models.APIKey: a test that arms a
+// budget or policy on its key would leak that row into every later fixture. One
+// budget test arming a 1-token ceiling used to cascade 402s through the vision
+// suite for exactly this reason.
+const testAPIKeyPrefix = "sk-integration-test-key"
+
+// testAPIKeySeq makes each Env's client key unique inside the test binary.
+var testAPIKeySeq atomic.Uint64
+
+// nextTestAPIKey returns a fresh client key for one Env.
+func nextTestAPIKey() string {
+	return fmt.Sprintf("%s-%d", testAPIKeyPrefix, testAPIKeySeq.Add(1))
+}
 
 // Env is a fully wired 9router-go instance: the production chi router from
 // app.ProvideRouter (same middleware stack, same route table), a private
@@ -110,7 +127,11 @@ func newEnvWithTokenSaver(t *testing.T, build func(*db.Repo) *handlers.TokenSave
 	}
 
 	repo := db.NewRepo(conn)
-	if err := repo.CreateApiKey("integration-key", testAPIKey, "Integration Suite", "integration-machine"); err != nil {
+	// The row id stays fixed: dashboard tests address it in URLs
+	// (/api/keys/integration-key/...). Only the secret is unique per Env, which
+	// is what isolates the process-wide caches keyed by it.
+	clientKey := nextTestAPIKey()
+	if err := repo.CreateApiKey("integration-key", clientKey, "Integration Suite", "integration-machine"); err != nil {
 		t.Fatalf("seed api key: %v", err)
 	}
 
@@ -129,7 +150,7 @@ func newEnvWithTokenSaver(t *testing.T, build func(*db.Repo) *handlers.TokenSave
 	return &Env{
 		BaseURL: srv.URL,
 		Repo:    repo,
-		APIKey:  testAPIKey,
+		APIKey:  clientKey,
 		client:  srv.Client(),
 	}
 }

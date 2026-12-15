@@ -330,7 +330,7 @@ func (h *DashboardHandler) refreshAutoClawCheckinToken(ctx context.Context, a au
 		h.markDeadGrant(conn, err)
 		return "", fmt.Errorf("autoclawcheckin: refresh: %w", err)
 	}
-	if result == nil || result.AccessToken == "" {
+	if result == nil || result.AccessToken == "" || result.RetainedToken {
 		return "", nil
 	}
 	h.persistAutoClawCheckinTokens(ctx, conn, raw, result, a)
@@ -339,8 +339,13 @@ func (h *DashboardHandler) refreshAutoClawCheckinToken(ctx context.Context, a au
 
 // persistAutoClawCheckinTokens writes the rotated pair back in the executor's
 // triple format. Device id and app key come from the stored credential (or
-// the client's constant), never from the refresh result.
+// the client's constant), never from the refresh result. A retained-token
+// result is refused: the generic persist must never treat a fail-soft answer
+// as a rotation, even though AutoClaw itself does not set the marker.
 func (h *DashboardHandler) persistAutoClawCheckinTokens(ctx context.Context, conn *models.ProviderConnection, raw map[string]any, result *oauth.TokenResult, a autoclawcheckin.Account) {
+	if result == nil || result.RetainedToken {
+		return
+	}
 	deviceID := a.DeviceID
 	appKey := a.AppKey
 	if _, d, k := autoclawSplitCredential(stringField(raw, "apiKey")); d != "" || k != "" {

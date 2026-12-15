@@ -19,6 +19,16 @@ type TokenResult struct {
 	Scope        string
 	ProjectID    string // provider-specific extra field
 	APIKey       string
+
+	// RetainedToken marks a fail-soft refresh: AccessToken is the caller's
+	// existing token, not a freshly minted one, and ExpiresIn is unknown (0).
+	// Transport, read and parse failures say nothing about the grant
+	// (upstream decolua/9router#df51ed77), so the refresh reports the old
+	// token with a nil error instead of a hard failure.
+	//
+	// A caller that persists tokens, stamps an expiry, clears an OAuth park
+	// or otherwise treats the result as a rotation MUST check this first.
+	RetainedToken bool
 }
 
 // Params holds all inputs for a refresh call.

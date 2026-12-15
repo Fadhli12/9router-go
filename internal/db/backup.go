@@ -58,12 +58,22 @@ func pruneOldBackups(destDir string, retentionDays int) error {
 }
 
 // StartBackupWorker runs PerformBackup every 24h in the background until ctx
-// is cancelled. The first backup runs immediately.
-func (r *Repo) StartBackupWorker(ctx context.Context, destDir string, retentionDays int, onErr func(error)) {
+// is cancelled. The first backup runs immediately, unless ctx is already
+// cancelled. The returned channel is closed when the worker has exited, so a
+// caller about to close the database or remove the destination directory can
+// wait for it instead of racing an in-flight backup.
+func (r *Repo) StartBackupWorker(ctx context.Context, destDir string, retentionDays int, onErr func(error)) <-chan struct{} {
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		ticker := time.NewTicker(24 * time.Hour)
 		defer ticker.Stop()
 		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
 			if _, err := r.PerformBackup(destDir, retentionDays); err != nil && onErr != nil {
 				onErr(err)
 			}
@@ -74,4 +84,5 @@ func (r *Repo) StartBackupWorker(ctx context.Context, destDir string, retentionD
 			}
 		}
 	}()
+	return done
 }

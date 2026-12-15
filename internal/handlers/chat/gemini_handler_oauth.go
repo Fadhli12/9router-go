@@ -16,8 +16,9 @@ type oauthTokenResult struct {
 	token     string
 	projectID string
 	// passthrough marks a result carrying no new token — the connection was
-	// healthy or unreadable. A waiter sharing the leader's flight must keep
-	// its own token rather than adopting the leader's.
+	// healthy, unreadable, or the refresher retained the current token. A
+	// waiter sharing the leader's flight must keep its own token rather than
+	// adopting the leader's.
 	passthrough bool
 }
 
@@ -242,6 +243,25 @@ func (h *ChatHandler) refreshOAuthLocked(connectionID, currentToken string) (oau
 		return oauthTokenResult{token: currentToken, projectID: projectID, passthrough: true},
 			fmt.Errorf("OAuth refresh for %s: refresher returned no token", provider)
 	}
+	// Fail-soft (upstream decolua/9router#df51ed77) returned the current token
+	// with an unknown expiry, not a fresh one. Persisting it would stamp a fake
+	// expiry, and clearing the park would release an account that never
+	// refreshed: keep the credential and every lock exactly as they are.
+	if refreshResult.RetainedToken {
+		retained := strings.TrimSpace(currentToken)
+		if retained == "" {
+			retained = strings.TrimSpace(oauthData.AccessToken)
+		}
+		if retained == "" {
+			retained, _ = connMap["apiKey"].(string)
+			retained = strings.TrimSpace(retained)
+		}
+		if retained == "" {
+			return oauthTokenResult{}, fmt.Errorf("OAuth refresh for %s: no access token to retain", provider)
+		}
+		log.Info("oauth", "refresh retained current token", "provider", provider, "connection", connectionID)
+		return oauthTokenResult{token: retained, projectID: projectID, passthrough: true}, nil
+	}
 	update := oauth.BuildConnectionUpdate(refreshResult)
 	var existing map[string]any
 	if err := json.Unmarshal([]byte(rawData), &existing); err != nil {
@@ -328,9 +348,26 @@ func (h *ChatHandler) forceRefreshLocked(connectionID string) (oauthTokenResult,
 		Client:               h.Client,
 		Provider:             provider,
 		RefreshToken:         oauthData.RefreshToken,
+		AccessToken:          oauthData.AccessToken,
 		Force:                true,
 		ProviderSpecificData: oauth.StringMap(forcePSD),
 	})
+	// The fail-soft contract (upstream decolua/9router#df51ed77) hands back the
+	// stored token with ExpiresIn 0 and a nil error. It is not a success: do
+	// not persist a fake expiry and do not clear the park. Return the unchanged
+	// credential so the caller can still use it, never an empty one.
+	if err == nil && result != nil && result.RetainedToken {
+		retained := strings.TrimSpace(oauthData.AccessToken)
+		if retained == "" {
+			retained, _ = connMap["apiKey"].(string)
+			retained = strings.TrimSpace(retained)
+		}
+		if retained == "" {
+			return oauthTokenResult{}, fmt.Errorf("OAuth refresh for %s: no stored access token to retain", provider)
+		}
+		log.Info("oauth", "force refresh retained current token", "provider", provider, "conn", connectionID)
+		return oauthTokenResult{token: retained, projectID: oauthData.ProjectID, passthrough: true}, nil
+	}
 	if err == nil && result != nil {
 		var existing map[string]any
 		if err := json.Unmarshal([]byte(rawData), &existing); err != nil {

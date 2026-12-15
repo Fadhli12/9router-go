@@ -39,6 +39,10 @@ func quotaCheck(w http.ResponseWriter, r *http.Request, apiKey *models.APIKey, l
 		log.Warn("rate limit", "token quota read failed, allowing", "key", apiKey.ID, "error", err)
 		return false
 	}
+	if state := CallerSpendStateFrom(r.Context()); state != nil {
+		state.QuotaUsed = used
+		state.QuotaKnown = true
+	}
 	if used < limits.TokenQuota {
 		return false
 	}
@@ -69,6 +73,10 @@ func budgetCheck(w http.ResponseWriter, r *http.Request, apiKey *models.APIKey, 
 		return false
 	}
 	d := budget.Check(r.Context(), reader.budgetReader(), apiKey.Key, limits.Budget, time.Now())
+	if state := CallerSpendStateFrom(r.Context()); state != nil {
+		state.BudgetSpend = d.Spend
+		state.BudgetKnown = true
+	}
 	if d.Alerting && !d.Refuse {
 		w.Header().Set("X-Budget-Status", "approaching")
 	}
@@ -178,6 +186,29 @@ func WithTokenSettler(ctx context.Context, settle func(actual int)) context.Cont
 		return ctx
 	}
 	return context.WithValue(ctx, tokenSettlerKey{}, settle)
+}
+
+// maskedReservation is a non-int value under reservedCtxKey, so the type
+// assertion in ReservedTokensFromContext reports "nothing reserved".
+type maskedReservation struct{}
+
+// WithTokenSettlementMasked hides the caller's TPM reservation and settler for
+// one internal sub-call (the tier classifier).
+//
+// The outbound forwarder settles middleware.ReservedTokensFromContext against
+// the usage it just metered. A classifier call runs inside the same request as
+// the answer it routes, so letting it settle would charge the caller's single
+// reservation with the classifier's tokens and then let the real answer settle
+// the same reservation again. Masking both values keeps that sub-call from
+// touching the caller's quota; the sub-call's own usage row is still written,
+// and its provider-scoped TPM slot is still acquired and settled by the
+// forwarder.
+func WithTokenSettlementMasked(ctx context.Context) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, reservedCtxKey{}, maskedReservation{})
+	return context.WithValue(ctx, tokenSettlerKey{}, func(int) {})
 }
 
 // SettleTokenUsageFromContext reconciles the reservation against actual usage,

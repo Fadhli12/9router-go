@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,9 @@ func SelectConnectionsNeedingRefresh(conns []*models.ProviderConnection, now tim
 		if strings.TrimSpace(data.RefreshToken) == "" {
 			continue
 		}
+		// A halted provider is not refreshed at all: its pool is suspended until
+		// an operator clears the latch, and refreshing the accounts would only
+		// spend token calls against the same verdict that halted it.
 		if resilience.IsProviderSuspended(providers.ResolveAlias(c.Provider)) {
 			continue
 		}
@@ -192,6 +196,61 @@ func runBackgroundRefreshTick(ctx context.Context, repo *db.Repo) {
 	}
 }
 
+// backgroundRefreshShouldPark reports whether a failed background refresh is
+// worth persisting as an OAuth park. A dead grant is parked for every provider:
+// IsRefreshGrantDead covers 401 plus the 400 invalid_grant shape minimax-code
+// (-global) and xAI return for a revoked token, and only a re-login repairs it.
+// Kiro also gets parked on the failures that do not prove the grant is dead
+// (403, 429, 5xx, transport, empty result, retained token): the tick runs every
+// two minutes, so without the persisted backoff one bad endpoint answer is
+// retried forever.
+// Context cancellation is never parked: it means the caller gave up, not that
+// the credential is bad.
+func backgroundRefreshShouldPark(provider string, err, ctxErr error, emptyResult bool) bool {
+	if ctxErr != nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if providers.IsRefreshGrantDead(err) {
+		return true
+	}
+	if providers.ResolveAlias(provider) != "kiro" {
+		return false
+	}
+	return emptyResult || isTransientRefreshFailure(err)
+}
+
+// isTransientRefreshFailure matches the token-endpoint answers that are worth
+// backing off but do not prove the grant is gone: 403, 429, 5xx, or a transport
+// error (http.Client wraps those in *url.Error). A 400 that is not a dead grant
+// and a malformed response are left alone.
+func isTransientRefreshFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var refreshErr *providers.OAuthRefreshError
+	if errors.As(err, &refreshErr) {
+		return refreshErr.Status == http.StatusForbidden ||
+			refreshErr.Status == http.StatusTooManyRequests ||
+			refreshErr.Status >= http.StatusInternalServerError
+	}
+	var urlErr *url.Error
+	return errors.As(err, &urlErr)
+}
+
+// backgroundRefreshFailureStatus is the status recorded on the park. A token
+// endpoint that answered carries its own status; a dead grant without one reads
+// as 401 (the historical default), and a transport failure reads as 503.
+func backgroundRefreshFailureStatus(err error) int {
+	var refreshErr *providers.OAuthRefreshError
+	if errors.As(err, &refreshErr) && refreshErr.Status != 0 {
+		return refreshErr.Status
+	}
+	if providers.IsRefreshGrantDead(err) {
+		return http.StatusUnauthorized
+	}
+	return http.StatusServiceUnavailable
+}
+
 // refreshBackgroundConnection refreshes one due connection under the
 // per-connection refresh lock, re-reading the row first so it does not spend
 // a single-use refresh token that a concurrent request already rotated.
@@ -213,6 +272,12 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 			return nil
 		}
 		fresh := due[0]
+		// Re-check immediately before the call: the latch can close between the
+		// selection above and this refresh (another account of the same provider
+		// getting suspended), and spending a token call after that is pointless.
+		if resilience.IsProviderSuspended(providers.ResolveAlias(fresh.Provider)) {
+			return nil
+		}
 
 		result, err := Refresh(ctx, &Params{
 			Client:               defaultRefreshHTTPClient,
@@ -221,22 +286,32 @@ func refreshBackgroundConnection(ctx context.Context, repo *db.Repo, c Connectio
 			AccessToken:          fresh.AccessToken,
 			ProviderSpecificData: fresh.ProviderSpecificData,
 		})
-		if err != nil || result == nil || result.AccessToken == "" {
-			log.Printf("[BG_TOKEN_REFRESH] refresh failed conn=%s provider=%s: %v", c.ID, fresh.Provider, err)
-			// Record the rejection so the tick, and the request path, stop
-			// hammering the token endpoint for a grant only a re-login fixes.
-			// IsRefreshGrantDead covers 401 plus the 400 invalid_grant shape
-			// minimax-code(-global) and xAI return for a revoked token; checking
-			// only the 401 let a dead minimax grant refresh every 5-minute tick
-			// forever (and each retry re-parked for 5 minutes, never surfacing
-			// reauth_required with the growing backoff).
-			if providers.IsRefreshGrantDead(err) {
-				status := http.StatusUnauthorized
-				var refreshErr *providers.OAuthRefreshError
-				if errors.As(err, &refreshErr) && refreshErr.Status != 0 {
-					status = refreshErr.Status
+		// A RetainedToken result is the fail-soft contract, not a rotation: the
+		// old access token and its expiry are unchanged (upstream
+		// decolua/9router#df51ed77). Treat it as a no-fresh-token outcome so
+		// nothing is persisted and no park is cleared; the existing temporary
+		// backoff containment below still parks Kiro, and a cancelled context
+		// is still never parked.
+		if err != nil || result == nil || result.AccessToken == "" || result.RetainedToken {
+			emptyResult := err == nil && (result == nil || result.AccessToken == "" || result.RetainedToken)
+			refreshErr := err
+			if refreshErr == nil {
+				if result != nil && result.RetainedToken {
+					refreshErr = errors.New("refresh retained the current token")
+				} else {
+					refreshErr = errors.New("empty access token in refresh result")
 				}
-				if until, failures, lockErr := repo.RecordConnectionOAuthFailure(c.ID, status, err); lockErr != nil {
+			}
+			log.Printf("[BG_TOKEN_REFRESH] refresh failed conn=%s provider=%s: %v", c.ID, fresh.Provider, refreshErr)
+			// Record the rejection so the tick, and the request path, stop
+			// hammering the token endpoint. A dead grant is parked for every
+			// provider because only a re-login fixes it; Kiro's transient
+			// failures are parked too, because the 2-minute tick would otherwise
+			// retry 403/429/5xx/transport/empty-or-retained-result forever with no backoff.
+			// A cancelled context is never parked: the caller gave up, which
+			// says nothing about the grant.
+			if backgroundRefreshShouldPark(fresh.Provider, err, ctx.Err(), emptyResult) {
+				if until, failures, lockErr := repo.RecordConnectionOAuthFailure(c.ID, backgroundRefreshFailureStatus(err), refreshErr); lockErr != nil {
 					log.Printf("[BG_TOKEN_REFRESH] park failed conn=%s: %v", c.ID, lockErr)
 				} else {
 					log.Printf("[BG_TOKEN_REFRESH] parked conn=%s until=%s failures=%d", c.ID, until.Format(time.RFC3339), failures)

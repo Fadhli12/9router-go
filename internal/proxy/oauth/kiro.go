@@ -25,6 +25,15 @@ func init() {
 // kiroRegionPattern guards the region interpolated into the IDC token URL.
 var kiroRegionPattern = regexp.MustCompile(`^[a-z]{2}-[a-z]+-[0-9]+$`)
 
+// retainedTokenResult is the upstream fail-soft contract
+// (decolua/9router#df51ed77): a transport, read or parse failure says nothing
+// about the grant, so the current access token rides on with an unknown expiry
+// and a nil error. RetainedToken keeps persistence callers from treating it as
+// a rotation.
+func retainedTokenResult(accessToken string) *TokenResult {
+	return &TokenResult{AccessToken: accessToken, RetainedToken: true}
+}
+
 // refreshKiro ports upstream refreshKiroToken (open-sse/services/tokenRefresh/providers.js):
 // AWS SSO OIDC device-code tokens refresh via the per-account clientId/clientSecret
 // against https://oidc.<region>.amazonaws.com/token (camelCase JSON contract);
@@ -88,13 +97,13 @@ func refreshKiroAWS(ctx context.Context, client *http.Client, refreshToken, acce
 		// nothing about the grant, so the current token rides on and the next
 		// request refreshes again. Retiring the account over it would park a
 		// healthy credential.
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("kiro: %w", &providers.OAuthRefreshError{Status: resp.StatusCode, Body: truncateBody(body)})
@@ -110,7 +119,7 @@ func refreshKiroAWS(ctx context.Context, client *http.Client, refreshToken, acce
 		// A 200 whose body does not parse is an upstream fault, not a verdict
 		// on the grant: keep the current token rather than surfacing it as a
 		// dead credential.
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	if tokens.AccessToken == "" {
 		return nil, fmt.Errorf("kiro: empty access token in refresh response")
@@ -148,13 +157,13 @@ func refreshKiroSocial(ctx context.Context, client *http.Client, refreshToken, a
 	resp, err := client.Do(req)
 	if err != nil {
 		// Same fail-soft as the AWS branch (upstream decolua/9router#df51ed77).
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("kiro: social %w", &providers.OAuthRefreshError{Status: resp.StatusCode, Body: truncateBody(body)})
@@ -166,7 +175,7 @@ func refreshKiroSocial(ctx context.Context, client *http.Client, refreshToken, a
 		ExpiresIn    int    `json:"expiresIn"`
 	}
 	if err := json.Unmarshal(body, &tokens); err != nil {
-		return &TokenResult{AccessToken: accessToken}, nil
+		return retainedTokenResult(accessToken), nil
 	}
 	if tokens.AccessToken == "" {
 		return nil, fmt.Errorf("kiro: empty access token in social refresh response")
