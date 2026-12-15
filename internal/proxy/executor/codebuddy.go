@@ -449,16 +449,27 @@ func stripReasoningContentStream(upstream io.Reader) io.Reader {
 			}
 			if choices, ok := chunk["choices"].([]any); ok && len(choices) > 0 {
 				if choice, ok := choices[0].(map[string]any); ok {
+					strippedReasoning := false
 					if delta, ok := choice["delta"].(map[string]any); ok {
 						// Vendors disagree on the thought-field name: kimi/GLM/
 						// DeepSeek send reasoning_content, others send bare
 						// reasoning or reasoning_details. Drop all three, or an
 						// alt shape smuggles the flood past the filter.
-						delete(delta, "reasoning_content")
-						delete(delta, "reasoning")
-						delete(delta, "reasoning_details")
+						for _, field := range []string{"reasoning_content", "reasoning", "reasoning_details"} {
+							if _, present := delta[field]; present {
+								delete(delta, field)
+								strippedReasoning = true
+							}
+						}
 					}
-					if !choiceCarriesOutput(choice) {
+					// Drop only a frame the strip itself emptied. CodeBuddy
+					// also pads per-choice frames with an empty delta and a
+					// null finish_reason; those carry no reasoning, and
+					// NormalizeEmptyFinishReason turns their blank reason into
+					// null downstream (decolua/9router 84fac8ce keeps them), so
+					// they must stay on the wire instead of being mistaken for
+					// reasoning-only frames.
+					if strippedReasoning && !choiceCarriesOutput(choice) {
 						return // reasoning-only frame: nothing left for the client
 					}
 				}
@@ -477,9 +488,10 @@ func stripReasoningContentStream(upstream io.Reader) io.Reader {
 }
 
 // choiceCarriesOutput reports whether a streamed choice still has something the
-// client can render after reasoning_content was removed. Usage-only chunks have
-// an empty choices array and never reach here; a choice with no content, no
-// tool_calls and no finish_reason is a bare reasoning frame and is dropped.
+// client can render after its reasoning fields were removed. Usage-only chunks
+// have an empty choices array and never reach here. The caller drops a choice
+// only when the removal is what emptied it: an upstream padding frame (empty
+// delta, null finish_reason) was already empty and is kept.
 func choiceCarriesOutput(choice map[string]any) bool {
 	if fr, ok := choice["finish_reason"].(string); ok && fr != "" {
 		return true

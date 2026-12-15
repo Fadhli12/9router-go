@@ -118,8 +118,10 @@ func TestComboBudgetUnknownComboDoesNotGate(t *testing.T) {
 func TestComboBudgetPerComboIsolation(t *testing.T) {
 	repo := budgetComboDB(t, `"a":{"budgetCalls":2},"b":{"budgetCalls":2}`)
 	h := &ChatHandler{Repo: repo}
-	if !h.admitComboDispatch(context.Background(), "a") || !h.admitComboDispatch(context.Background(), "a") {
-		t.Fatal("setup: combo a must admit its first two calls")
+	for call := range 2 {
+		if !h.admitComboDispatch(context.Background(), "a") {
+			t.Fatalf("setup: a must admit call %d", call+1)
+		}
 	}
 	if h.admitComboDispatch(context.Background(), "a") {
 		t.Fatal("combo a must be capped")
@@ -144,8 +146,10 @@ func TestComboBudgetPruneUsesEachEntryOwnWindow(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 
 	// slow spends its whole ceiling inside its own window.
-	if !h.admitComboDispatch(context.Background(), "slow") || !h.admitComboDispatch(context.Background(), "slow") {
-		t.Fatal("setup: slow must admit its first two calls")
+	for call := range 2 {
+		if !h.admitComboDispatch(context.Background(), "slow") {
+			t.Fatalf("setup: slow must admit call %d", call+1)
+		}
 	}
 	if got := comboBudgetCount(h, "slow"); got < 2 {
 		t.Fatalf("setup: slow count = %d, want 2", got)
@@ -179,8 +183,10 @@ func TestComboBudgetPruneStillCollectsExpiredEntries(t *testing.T) {
 	h := &ChatHandler{Repo: repo}
 	// long spends its own ceiling, so the assertion is about the prune
 	// preserving an already-capped neighbour rather than about counting.
-	if !h.admitComboDispatch(context.Background(), "long") || !h.admitComboDispatch(context.Background(), "long") {
-		t.Fatal("setup: long must admit its first two calls")
+	for call := range 2 {
+		if !h.admitComboDispatch(context.Background(), "long") {
+			t.Fatalf("setup: long must admit call %d", call+1)
+		}
 	}
 	if !h.admitComboDispatch(context.Background(), "short") {
 		t.Fatal("setup: short must admit its first call")

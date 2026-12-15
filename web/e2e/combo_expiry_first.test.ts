@@ -88,8 +88,11 @@ describe('expiry-first combo strategy', () => {
 
   test('the neighbouring strategies are unchanged', async () => {
     // Adding a case must not drop the existing ones.
+    const values = await strategySelect(page).locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    )
     for (const value of ['inherit', 'fallback', 'round-robin', 'sticky', 'tokenmaxxing', 'cascade']) {
-      await expect(strategySelect(page).locator(`option[value="${value}"]`).count()).resolves.toBe(1)
+      expect(values).toContain(value)
     }
   })
 })

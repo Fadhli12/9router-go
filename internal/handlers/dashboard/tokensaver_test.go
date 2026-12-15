@@ -8,6 +8,8 @@ import (
 	"testing"
 
 	json "encoding/json/v2"
+
+	"9router/proxy/internal/tokensaver"
 )
 
 func TestDashboard_HandleTestRTK(t *testing.T) {
@@ -67,8 +69,39 @@ func TestDashboard_HandleGetRTKFilters(t *testing.T) {
 		t.Fatalf("failed to decode response: %v", err)
 	}
 
-	if len(res.Filters) != 57 {
-		t.Fatalf("expected 56 filters, got: %d", len(res.Filters))
+	// The catalog is the embedded filters/*.json set, not a hand-maintained
+	// count: upstream 66143dafa added filters (uv-sync and terraform apply among
+	// them) and the old literal went stale, failing the endpoint for returning
+	// every filter. Compare the response against the loaded catalog exactly, so
+	// a dropped, duplicated or renamed filter still fails.
+	catalog := tokensaver.LoadFilters()
+	if len(res.Filters) != len(catalog) {
+		t.Fatalf("filters = %d, want %d (the embedded catalog)", len(res.Filters), len(catalog))
+	}
+	want := make(map[string]string, len(catalog))
+	for _, f := range catalog {
+		want[f.ID] = f.Category
+	}
+	seen := make(map[string]bool, len(res.Filters))
+	for _, f := range res.Filters {
+		if seen[f.ID] {
+			t.Errorf("filter %q served twice", f.ID)
+			continue
+		}
+		seen[f.ID] = true
+		category, ok := want[f.ID]
+		if !ok {
+			t.Errorf("filter %q is not in the embedded catalog", f.ID)
+			continue
+		}
+		if f.Category != category {
+			t.Errorf("filter %q category = %q, want %q", f.ID, f.Category, category)
+		}
+	}
+	for id := range want {
+		if !seen[id] {
+			t.Errorf("filter %q missing from the response", id)
+		}
 	}
 	// The ping filter is the one this PR adds; pin it by id so its presence in
 	// the operator-facing catalog is asserted, not just the count.

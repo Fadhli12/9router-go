@@ -128,8 +128,19 @@ func planOrderCases() []planOrderCase {
 func TestCodexPlanOrderDirectAndFailover(t *testing.T) {
 	for _, tc := range planOrderCases() {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Run("direct", func(t *testing.T) { planOrderAssertDirect(t, tc) })
-			t.Run("failover", func(t *testing.T) { planOrderAssertFailover(t, tc) })
+			// Failover records latency for the shared connection IDs. Clear it
+			// between lanes and cases: this test pins the no-sample rotation
+			// fallback, not the latency-weighted strategy's choice.
+			t.Run("direct", func(t *testing.T) {
+				resetLatencySamples()
+				t.Cleanup(resetLatencySamples)
+				planOrderAssertDirect(t, tc)
+			})
+			t.Run("failover", func(t *testing.T) {
+				resetLatencySamples()
+				t.Cleanup(resetLatencySamples)
+				planOrderAssertFailover(t, tc)
+			})
 		})
 	}
 }

@@ -1,13 +1,13 @@
 package chat
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
-	"time"
 
 	"9router/proxy/internal/db"
 )
@@ -119,11 +119,11 @@ func (u *freePiParkOnceUpstream) handler() http.Handler {
 		w.Header().Set("Content-Type", "text/event-stream")
 		switch {
 		case parkNow:
-			// Name the window: an unnamed 429 takes the 30s account-cooldown
-			// floor, which outlives this test's 3s wait and would fail turn 3
-			// on the park rather than on the pin. The test asserts that the
-			// pinned owner is re-selected once its park expires; 1s keeps the
-			// park real (written and enforced) while letting it expire.
+			// Name a short window. The test does not wait it out either way:
+			// it expires the park through the Repo and asserts the pin, so
+			// this header only keeps the park a named-window case. An unnamed
+			// 429 takes the 30s account-cooldown floor (retry_after.go), the
+			// production guard the test must not depend on.
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = io.WriteString(w, `{"code":"hourly_ceiling","message":"Our spare capacity is busy right now."}`)
@@ -209,10 +209,19 @@ func TestFreePiLongConversationSurvivesOwnerPark(t *testing.T) {
 	// Turn 3 (owner serving again) must go straight back to the opener
 	// without dialling the other account. If the park erased the binding,
 	// rotation hands this turn to the other account and it is refused.
-	// The park the gateway wrote for the ceiling is seconds-scale; wait it
-	// out so the owner is eligible again — the assertion is about which
-	// account the turn chooses, not about the park's duration.
-	time.Sleep(3 * time.Second)
+	//
+	// The park itself is a real production lock, and how long it lasts is not
+	// this test's contract: an unnamed 429 is floored at
+	// minRateLimitCooldownSec (30s, retry_after.go), so waiting it out makes
+	// the turn depend on that duration (and on wall-clock timing) instead of
+	// on the pin. Expire it deterministically. ResetConnectionHealthState is
+	// the Repo API that clears both axes the failed turn wrote: the
+	// account-scoped cooldown (rateLimitedUntil) and the per-model locks
+	// (modelLock_*). The affinity binding is in-memory and untouched, so the
+	// pin assertion above still has to hold for this turn to pass.
+	if err := repo.ResetConnectionHealthState(context.Background(), "fp-a"); err != nil {
+		t.Fatalf("expire fp-a park: %v", err)
+	}
 	hitsBefore := up.hitsBy[other]
 	rec := doTurn(`},{"type":"tool_result","tool_use_id":"t2","content":"r2"`)
 	if rec.Code != http.StatusOK {

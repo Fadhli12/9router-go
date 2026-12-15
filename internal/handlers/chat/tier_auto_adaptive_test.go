@@ -306,12 +306,12 @@ func TestTierAdaptiveClassifierErrorRetainsPin(t *testing.T) {
 }
 
 func TestTierAdaptiveCustomToolOutputStaysPinned(t *testing.T) {
-	h, ctx, _, key := tierAdaptiveTestSetup(t)
+	h, _, _, _ := tierAdaptiveTestSetup(t)
 	body := []byte(`{"input":[{"type":"custom_tool_call_output","call_id":"ct_1","output":"ok"}]}`)
-	ctx = withRequestMemos(handlerutil.WithSessionID(context.Background(), "session-adaptive"))
+	ctx := withRequestMemos(handlerutil.WithSessionID(context.Background(), "session-adaptive"))
 	parent := resolveTierAdaptiveParent(t, h, ctx)
 	// The pin key is computed from the same body the routing call sees.
-	key = tierConversationKey(ctx, body, "tier-parent")
+	key := tierConversationKey(ctx, body, "tier-parent")
 	low, err := h.resolveModelForRequest(ctx, providerPreferences{}, "tier-low")
 	if err != nil {
 		t.Fatalf("resolve tier-low: %v", err)
@@ -331,7 +331,7 @@ func TestTierAdaptiveCustomToolOutputStaysPinned(t *testing.T) {
 }
 
 func TestTierAdaptiveFusionChildRejected(t *testing.T) {
-	h, ctx, body, _ := tierAdaptiveTestSetup(t)
+	h, _, body, _ := tierAdaptiveTestSetup(t)
 	settings := tierAutoSettings()
 	strategies := settings["comboStrategies"].(map[string]any)
 	delete(strategies, "tier-research")
@@ -342,7 +342,7 @@ func TestTierAdaptiveFusionChildRejected(t *testing.T) {
 		t.Fatalf("UpdateSettingsRaw: %v", err)
 	}
 	// Fresh request memo: the settings holder must read the fusion strategy.
-	ctx = withRequestMemos(handlerutil.WithSessionID(context.Background(), "session-adaptive"))
+	ctx := withRequestMemos(handlerutil.WithSessionID(context.Background(), "session-adaptive"))
 	parent := resolveTierAdaptiveParent(t, h, ctx)
 	withTierClassifier(t, func(context.Context, string, []byte, int) (tierName, tierUsage, error) {
 		return tierHigh, tierUsage{}, nil
@@ -370,7 +370,15 @@ func TestTierProviderWireFamilyUsesRealTransport(t *testing.T) {
 		wantOK   bool
 	}{
 		{"openai plain forwarder", "openai", "gpt-4o", tierWireChat, true},
-		{"qwencloud declares openai", "qwencloud", "qwen4-max", tierWireChat, true},
+		// qwencloud now serves three lanes on one key: the chat endpoint,
+		// an Anthropic-shaped Messages endpoint, and a Responses endpoint
+		// (upstream feat/qwencloud-claude-responses-lanes, registry/qwencloud.js
+		// transports[]; pinned by TestQwenCloudLanes_Registry and
+		// providers_known.go:532-549). A dual-wire provider has no
+		// executor-level proof of which lane a request takes, so
+		// tierProviderWireFamilyConn fails closed (portable:736) instead of
+		// proving Chat from the base URL.
+		{"qwencloud dual wire is refused", "qwencloud", "qwen4-max", "", false},
 		{"claude is the messages lane", "claude", "claude-sonnet-4-5", tierWireMessages, true},
 		{"minimax-code explicitly declares messages", "minimax-code", "minimax-m2.7", tierWireMessages, true},
 		{"codex runs a responses executor", "codex", "gpt-5", "", false},

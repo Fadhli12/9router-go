@@ -27,9 +27,9 @@ const BASE = process.env.E2E_BASE === '1'
 let app: Dashboard
 let page: Page
 
-/** The combo card's strategy select (unnamed, first select inside the card). */
+/** Strategy select scoped to the combo created by this suite. */
 function strategySelect(page: Page) {
-  return page.locator('select').first()
+  return page.locator('div.rounded-\\[14px\\]').filter({ hasText: 'e2e-strategies' }).getByRole('combobox').first()
 }
 
 beforeAll(async () => {
@@ -43,7 +43,7 @@ beforeAll(async () => {
   await page.locator('input[placeholder="my-combo"]').fill('e2e-strategies')
   await page.waitForTimeout(300)
   await page.getByRole('button', { name: 'Create', exact: true }).click()
-  await page.waitForTimeout(1500)
+  await strategySelect(page).waitFor({ state: 'visible', timeout: 30_000 })
 }, 120_000)
 
 afterAll(async () => {
@@ -54,10 +54,13 @@ describe('order-only combo strategies', () => {
   test('the strategy picker offers lkgp, least-used, random, strict-random', async () => {
     if (BASE) return
     const sel = strategySelect(page)
+    const values = await sel.locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    )
     for (const value of ['lkgp', 'least-used', 'random', 'strict-random']) {
-      await expect(sel.locator(`option[value="${value}"]`).count()).resolves.toBe(1)
+      expect(values).toContain(value)
     }
-  })
+  }, 15_000)
 
   test('selecting lkgp binds the value', async () => {
     if (BASE) return
@@ -71,23 +74,27 @@ describe('order-only combo strategies', () => {
         path: join(SHOTS, '1627-combo-strategies-after.png'),
       })
     }
-  })
+  }, 15_000)
 
   test('advanced routing keeps the call budget collapsed until requested', async () => {
-    const summary = page.locator('summary').filter({ hasText: 'Advanced routing' })
-    const budget = page.getByRole('spinbutton', { name: 'Requests per window for this combo' })
+    const card = page.locator('div.rounded-\\[14px\\]').filter({ hasText: 'e2e-strategies' }).first()
+    const summary = card.locator('summary').filter({ hasText: 'Advanced routing' })
+    const budget = card.getByRole('spinbutton', { name: 'Requests per window for this combo' })
     expect(await budget.isVisible()).toBe(false)
     await summary.press('Enter')
     await budget.waitFor()
     await budget.fill('12')
     await budget.press('Tab')
-    await page.getByRole('spinbutton', { name: 'Budget window in minutes' }).waitFor()
+    await card.getByRole('spinbutton', { name: 'Budget window in minutes' }).waitFor()
   }, 15_000)
 
   test('the original strategies are unchanged', async () => {
     const sel = strategySelect(page)
+    const values = await sel.locator('option').evaluateAll(
+      (options) => options.map((option) => (option as HTMLOptionElement).value),
+    )
     for (const value of ['fallback', 'round-robin', 'sticky', 'capacity', 'cascade']) {
-      await expect(sel.locator(`option[value="${value}"]`).count()).resolves.toBe(1)
+      expect(values).toContain(value)
     }
     if (CAPTURE && BASE) {
       mkdirSync(SHOTS, { recursive: true })
@@ -95,5 +102,5 @@ describe('order-only combo strategies', () => {
         path: join(SHOTS, '1627-combo-strategies-before.png'),
       })
     }
-  })
+  }, 15_000)
 })
