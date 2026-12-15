@@ -125,6 +125,8 @@ export type {
   JailbreakImportResult,
   JailbreakMatch,
   MiniMaxCheckinResult,
+  ZcodeClaimablePlan,
+  AutoClawCheckinResult,
 } from './types'
 
 export * from './runtime'

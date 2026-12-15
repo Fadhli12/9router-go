@@ -66,6 +66,10 @@ func (r *Repo) CreateApiKeyWithLimits(ctx context.Context, p CreateApiKeyParams)
 		machineVal = p.MachineID
 	}
 
+	// Resolve the apiKeys column set before the transaction opens: the probe
+	// may borrow a second pool connection, and with a pool of one it would
+	// wait forever on the connection this transaction holds.
+	columns := r.apiKeyColumnsFor()
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin create api key %s: %w", p.ID, err)
@@ -77,7 +81,7 @@ func (r *Repo) CreateApiKeyWithLimits(ctx context.Context, p CreateApiKeyParams)
 	// neither column, and naming one there fails the insert outright.
 	query := `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt) VALUES (?, ?, ?, ?, ?, ?)`
 	args := []any{p.ID, p.Key, nameVal, machineVal, true, now}
-	if r.apiKeyColumnsFor() != apiKeyColumnsBase {
+	if columns != apiKeyColumnsBase {
 		query = `INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt, maxConcurrent, allowedProviders) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 		args = append(args, p.MaxConcurrent, p.AllowedProviders)
 	}
@@ -403,6 +407,19 @@ func (r *Repo) SetApiKeyName(keyID, name string) error {
 	)
 	if err != nil {
 		return fmt.Errorf("set api key name %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// SetApiKeyNote stores the operator-facing note on a key (issue #2318). Like
+// the name it never reaches the wire; an empty value clears it.
+func (r *Repo) SetApiKeyNote(keyID, note string) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET note = ? WHERE id = ?`,
+		note, keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key note %s: %w", keyID, err)
 	}
 	return nil
 }

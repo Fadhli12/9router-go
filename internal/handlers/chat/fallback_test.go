@@ -47,14 +47,13 @@ func TestApplyTokenSavers_RTKOnly(t *testing.T) {
 	h, cleanup := setupHandlerForForward(t)
 	defer cleanup()
 	h.TokenSaver.SetRTK(true)
+	h.TokenSaver.UpdateFromSettings(&db.SettingsData{RTKEnabled: true, RTKDeduplicate: true, RTKMaxLines: 250, RTKMaxChars: 10 * 1024 * 1024})
 
 	// RTK compresses tool messages with large content. Build via json.Marshal
 	// so newlines are properly escaped (raw newlines are invalid JSON).
 	var sb strings.Builder
 	for i := 0; i < 300; i++ {
-		sb.WriteString("unique log line number ")
-		sb.WriteString(strconv.Itoa(i))
-		sb.WriteString("\n")
+		sb.WriteString("repetitive log line\n")
 	}
 	body, err := json.Marshal(map[string]any{
 		"messages": []any{
@@ -582,6 +581,7 @@ func TestApplyTokenSavers_BypassHeader(t *testing.T) {
 			h, cleanup := setupHandlerForForward(t)
 			defer cleanup()
 			h.TokenSaver.SetRTK(true)
+			h.TokenSaver.UpdateFromSettings(&db.SettingsData{RTKEnabled: true, RTKDeduplicate: true, RTKMaxLines: 250, RTKMaxChars: 10 * 1024 * 1024})
 			h.TokenSaver.SetCaveman(true)
 
 			// Long repetitive tool output that RTK would otherwise compress.
@@ -613,28 +613,60 @@ func TestApplyTokenSavers_BypassHeader(t *testing.T) {
 }
 
 func TestApplyTokenSavers_NonBypassValueStillProcessed(t *testing.T) {
-	// Anything that is not a documented opt-out value runs the savers normally.
+	// With no bypass context, RTK must still apply a filter matched to the
+	// command that produced the tool output. Unknown commandless text is
+	// intentionally left alone by content-only autodetection.
 	h, cleanup := setupHandlerForForward(t)
 	defer cleanup()
 	h.TokenSaver.SetRTK(true)
 
-	var sb strings.Builder
-	for i := 0; i < 300; i++ {
-		sb.WriteString("unique log line number ")
-		sb.WriteString(strconv.Itoa(i))
-		sb.WriteString("\n")
-	}
 	body, err := json.Marshal(map[string]any{
 		"messages": []any{
-			map[string]any{"role": "tool", "content": sb.String()},
+			map[string]any{
+				"role": "assistant",
+				"tool_calls": []any{
+					map[string]any{
+						"id":   "call_1",
+						"type": "function",
+						"function": map[string]any{
+							"name":      "bash",
+							"arguments": `{"command":"git branch"}`,
+						},
+					},
+				},
+			},
+			map[string]any{
+				"role":         "tool",
+				"tool_call_id": "call_1",
+				"content":      "  main\n* feature/rtk\n  release\n" + strings.Repeat("noise line\n", 200),
+			},
 		},
 	})
 	if err != nil {
 		t.Fatalf("marshal body: %v", err)
 	}
-	got, _, _, _ := h.applyTokenSavers(context.Background(), body, false, "", "")
-	if string(got) == string(body) {
-		t.Error("expected RTK to process body when header is not a bypass value")
+	got, _, saved, _ := h.applyTokenSavers(context.Background(), body, false, "", "")
+	if saved == 0 {
+		t.Fatal("expected command-matched RTK to report token savings without a bypass")
+	}
+	var result struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(got, &result); err != nil {
+		t.Fatalf("decode processed body: %v", err)
+	}
+	if len(result.Messages) != 2 {
+		t.Fatalf("got %d messages, want 2", len(result.Messages))
+	}
+	content := result.Messages[1].Content
+	if !strings.Contains(content, "feature/rtk") {
+		t.Errorf("RTK lost the branch name: %q", content)
+	}
+	if strings.Contains(content, "noise line") {
+		t.Errorf("command-matched RTK filter did not run: %q", content)
 	}
 }
 

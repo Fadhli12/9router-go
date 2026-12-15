@@ -9,6 +9,7 @@ package providers
 // stays the alias -> canonical id table used when resolving incoming model ids.
 var RegistryAliases = map[string]string{
 	"agy-acp":           "agcpy",
+	"opencode-acp":      "ocacp",
 	"antigravity":       "ag",
 	"api-airforce":      "af",
 	"assemblyai":        "aai",
@@ -44,6 +45,7 @@ var RegistryAliases = map[string]string{
 	"free-pi":           "fp",
 	"gemini-cli":        "gc",
 	"gemini-web":        "gweb",
+	"google-ai-plan":    "gaip",
 	"github":            "gh",
 	"google-pse":        "gpse",
 	"grok-cli":          "gcli",

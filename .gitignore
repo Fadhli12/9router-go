@@ -124,3 +124,4 @@ deploy/docker-compose.override.yml
 # Python bytecode
 __pycache__/
 *.pyc
+basechk/

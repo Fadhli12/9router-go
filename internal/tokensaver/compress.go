@@ -36,15 +36,19 @@ const (
 // exact-case map protected only the clients that happened to use the
 // capitalised spelling, which is the opposite of what the list is for.
 var protectedTools = map[string]bool{
-	"read":     true,
-	"grep":     true,
-	"edit":     true,
-	"write":    true,
-	"patch":    true,
-	"anchor":   true,
-	"glob":     true,
-	"view":     true,
-	"list_dir": true,
+	"read":         true,
+	"read_file":    true,
+	"readfile":     true,
+	"read_file_v2": true,
+	"view_file":    true,
+	"grep":         true,
+	"edit":         true,
+	"write":        true,
+	"patch":        true,
+	"anchor":       true,
+	"glob":         true,
+	"view":         true,
+	"list_dir":     true,
 }
 
 func isProtectedTool(name string) bool {
@@ -264,6 +268,19 @@ func bodyMentionsToolOutput(body []byte) bool {
 	return false
 }
 
+// compressToolText routes one tool-result payload: a resolved shell command
+// keeps the command-scoped path; a known tool with no command still gets the
+// normalize stage (upstream 7f621680); an unknown tool is content-scoped only.
+func compressToolText(text, command, toolName string, cfg RTKConfig) string {
+	if command != "" {
+		return CompressTextWithCommand(text, command, cfg)
+	}
+	if toolName != "" {
+		return compressTextWithTool(text, toolName, cfg)
+	}
+	return CompressTextWithCommand(text, "", cfg)
+}
+
 // CompressMessagesWithConfig compresses tool_result content in LLM request bodies in-place using RTKConfig.
 // Returns modified body and true if any compression was applied.
 func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
@@ -317,15 +334,19 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				continue
 			}
 			if output, ok := msg["output"].(string); ok && len(output) > MinCompressSize {
-				msg["output"] = CompressTextWithCommand(output, command, cfg)
-				compressed = true
+				if next, did := compressTextIfChanged(output, command, name, cfg); did {
+					msg["output"] = next
+					compressed = true
+				}
 			} else if outputArr, ok := msg["output"].([]any); ok {
 				for _, part := range outputArr {
 					if partMap, ok := part.(map[string]any); ok {
 						if t, ok := partMap["type"].(string); ok && (t == "input_text" || t == "text") {
 							if text, ok := partMap["text"].(string); ok && len(text) > MinCompressSize {
-								partMap["text"] = CompressTextWithCommand(text, command, cfg)
-								compressed = true
+								if next, did := compressTextIfChanged(text, command, name, cfg); did {
+									partMap["text"] = next
+									compressed = true
+								}
 							}
 						}
 					}
@@ -352,15 +373,19 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				continue
 			}
 			if content, ok := msg["content"].(string); ok && len(content) > MinCompressSize {
-				msg["content"] = CompressTextWithCommand(content, command, cfg)
-				compressed = true
+				if next, did := compressTextIfChanged(content, command, name, cfg); did {
+					msg["content"] = next
+					compressed = true
+				}
 			} else if contentArr, ok := msg["content"].([]any); ok {
 				for _, part := range contentArr {
 					if partMap, ok := part.(map[string]any); ok {
 						if t, ok := partMap["type"].(string); ok && t == "text" {
 							if text, ok := partMap["text"].(string); ok && len(text) > MinCompressSize {
-								partMap["text"] = CompressTextWithCommand(text, command, cfg)
-								compressed = true
+								if next, did := compressTextIfChanged(text, command, name, cfg); did {
+									partMap["text"] = next
+									compressed = true
+								}
 							}
 						}
 					}
@@ -397,19 +422,25 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 				}
 
 				if text, ok := block["text"].(string); ok && len(text) > MinCompressSize {
-					block["text"] = CompressTextWithCommand(text, command, cfg)
-					compressed = true
+					if next, did := compressTextIfChanged(text, command, name, cfg); did {
+						block["text"] = next
+						compressed = true
+					}
 				}
 				if content, ok := block["content"].(string); ok && len(content) > MinCompressSize {
-					block["content"] = CompressTextWithCommand(content, command, cfg)
-					compressed = true
+					if next, did := compressTextIfChanged(content, command, name, cfg); did {
+						block["content"] = next
+						compressed = true
+					}
 				} else if innerArr, ok := block["content"].([]any); ok {
 					for _, innerPart := range innerArr {
 						if innerBlock, ok := innerPart.(map[string]any); ok {
 							if innerBlock["type"] == "text" {
 								if text, ok := innerBlock["text"].(string); ok && len(text) > MinCompressSize {
-									innerBlock["text"] = CompressTextWithCommand(text, command, cfg)
-									compressed = true
+									if next, did := compressTextIfChanged(text, command, name, cfg); did {
+										innerBlock["text"] = next
+										compressed = true
+									}
 								}
 							}
 						}
@@ -436,26 +467,21 @@ func CompressMessagesWithConfig(body []byte, cfg RTKConfig) ([]byte, bool) {
 	return out, true
 }
 
-// CompressText applies content-aware compression.
+func compressTextIfChanged(text, command, toolName string, cfg RTKConfig) (string, bool) {
+	next := compressToolText(text, command, toolName, cfg)
+	return next, next != text
+}
+
+// CompressText is the content-scoped legacy entry point. The lossy
+// content-shape filters (git-diff, git-log, grep, tree, smart-truncate) are
+// disabled — upstream rtk DISABLED_FILTERS — so text that matches them is
+// returned untouched instead of being truncated; compression only happens
+// through the command-scoped filters in CompressTextDetailedWithCommand.
 func CompressText(text string) string {
 	if len(text) < MinCompressSize {
 		return text
 	}
-	trimmed := strings.TrimSpace(text)
-
-	if isGitDiff(trimmed) {
-		return compressGitDiff(trimmed)
-	}
-	if isGitLog(trimmed) {
-		return compressGitLog(trimmed)
-	}
-	if isGrepOutput(trimmed) {
-		return compressGrep(trimmed)
-	}
-	if isTreeOutput(trimmed) {
-		return compressTree(trimmed)
-	}
-	return smartTruncate(trimmed)
+	return CompressTextWithCommand(text, "", DefaultRTKConfig())
 }
 
 func isGitDiff(s string) bool {

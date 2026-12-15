@@ -64,9 +64,11 @@ var formatLevels = map[string][]string{
 	"kimi":            levelMax,
 	"deepseek":        levelHiMax,
 	"commandcode":     levelCMDCode,
-	// Same level set: the Provider API's chat lane carries the identical
-	// reasoning_effort vocabulary, and its Messages lane resolves through the
-	// claude-adaptive capability the way every Anthropic wire does.
+	// Same level set: the Provider API's chat lane carries the same
+	// reasoning_effort vocabulary except the disable: it refuses "none" and
+	// most models refuse its "off", so sanitizeCommandcodeGoatChatBody drops
+	// the field on the wire; its Messages lane
+	// resolves through the claude-adaptive capability like every Anthropic wire.
 	"commandcode-goat": levelCMDCode,
 	"minimax":          levelOnOff,
 	"hunyuan":          levelBase,
@@ -169,6 +171,12 @@ var patternThinking = []thinkingPattern{
 	{Provider: "codebuddy-cn", Pattern: "hy4-preview", Levels: []string{"high"}},
 	// codebuddy-intl rides the same gateway catalog, so its deepseek levels match.
 	{Provider: "codebuddy-intl", Pattern: "deepseek-v4*", Levels: []string{"low", "high", "xhigh"}},
+	// MiniMax direct API-key lane: M4 takes the five adaptive efforts and
+	// cannot switch thinking off; older models keep their wire defaults.
+	// Provider-qualified so a same-named model on another lane (minimax-code
+	// M3) keeps its own set. Upstream 7bf4dac6.
+	{Provider: "minimax", Pattern: "MiniMax-M4", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
+	{Provider: "minimax-cn", Pattern: "MiniMax-M4", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
 	// MiniMax Code (mcode) — adaptive effort via output_config.effort. M3.1
 	// always thinks (no none) and offers the five efforts; M3 is switchable
 	// with none/high only. The M2.7 pair takes no pattern and falls through to
@@ -191,15 +199,17 @@ var patternThinking = []thinkingPattern{
 // lives here. GPT-6 Sol/Luna are "responses-lite": they take an effort but
 // neither "none" nor "minimal".
 var codexModelThinkingLevels = map[string][]string{
-	"gpt-6-sol":   {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6-luna":  {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6.1-sol": {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6.2-sol": {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-sol":     {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-luna":    {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.1-sol":   {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.2-sol":   {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.3-astra": {"low", "medium", "high", "xhigh", "max"},
 	// The `[1m]` ids resolve to their base model upstream (upstreamModelId),
 	// so they keep the base model's level set.
-	"gpt-6-sol[1m]":   {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6-luna[1m]":  {"low", "medium", "high", "xhigh", "max"},
-	"gpt-6.2-sol[1m]": {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-sol[1m]":     {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6-luna[1m]":    {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.2-sol[1m]":   {"low", "medium", "high", "xhigh", "max"},
+	"gpt-6.3-astra[1m]": {"low", "medium", "high", "xhigh", "max"},
 }
 
 // codexModelLevels returns the registry-declared levels for a Codex model, with

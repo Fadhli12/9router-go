@@ -101,7 +101,11 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		}
 	}
 
-	ctx := handlerutil.WithSessionID(r.Context(), handlerutil.ExtractSessionID(r))
+	sessionID := handlerutil.ExtractSessionID(r)
+	if sessionID == "" {
+		sessionID = claudeSessionIDFromBody(body)
+	}
+	ctx := handlerutil.WithSessionID(r.Context(), sessionID)
 	// One settings read, one model resolution, one jailbreak lookup per
 	// request: every later helper that needs any of them takes it from these
 	// holders instead of querying SQLite again.
@@ -131,6 +135,9 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// outlive the request (docs/provider-limits-plan.md D7).
 	ctx = withProviderLimitState(ctx)
 	ctx = handlerutil.WithClientAnthropicBeta(ctx, r.Header.Get("anthropic-beta"))
+	// The Claude OAuth fingerprint reads the caller's UA/X-App/beta and, for a
+	// native Claude Code client, its per-request ids.
+	ctx = handlerutil.WithClientFingerprintHeaders(ctx, r.Header)
 	ctx = handlerutil.WithClientAnthropicVersion(ctx, r.Header.Get("anthropic-version"))
 	ctx = translator.WithRequestedModel(ctx, stripModelContextMarker(modelName))
 	ctx = thinking.WithSuffixIntent(ctx, suffixIntent)
@@ -228,6 +235,10 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Same session-slot lift as the Messages lane: a conversation-bound
+	// target pins its opening account even when the client sent no session
+	// identity at all. See withConversationSession.
+	ctx = withConversationSession(ctx, modelInfo, body)
 
 	if !enforceProviderPermission(w, r, modelInfo) {
 		return
@@ -246,10 +257,23 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		body = trimmed
 	}
 
-	requiredCaps := DetectRequiredCapabilities(body)
+	// One decode of the body serves the capability scan below and the
+	// single-model rewrite in handleSingleModel. A stage that rewrites the
+	// bytes (the key-context trim above, the legacy-media strip below)
+	// invalidates the holder automatically — the next scan or rewrite
+	// compares the bytes it is handed against the decoded ones and decodes
+	// for itself when they differ.
+	ctx = withChatBodyDecode(ctx, body)
+
+	var requiredCaps map[string]bool
+	if m := peekChatBodyDecode(ctx, body); m != nil {
+		requiredCaps = DetectRequiredCapabilitiesMap(m)
+	} else {
+		requiredCaps = DetectRequiredCapabilities(body)
+	}
 
 	if len(modelInfo.ComboModels) > 0 {
-		augmented, comboStrategy, injected := h.applyCapacityAdapter(modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
+		augmented, comboStrategy, injected := h.applyCapacityAdapter(ctx, modelInfo.ComboModels, requiredCaps, modelInfo.Strategy, reqBody.Model, requestKeyID(r))
 		// The capacity pool can prepend a capable model from a provider the
 		// client excluded, so the augmented list faces the same preference
 		// filter the combo's own members already passed.
@@ -269,19 +293,19 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		// is text-only. When no candidate can serve it, strip it rather than
 		// let a text-only upstream reject the whole conversation on a block
 		// this turn does not need.
-		body = maybeStripLegacyMediaBytes(body, augmented)
-		if h.comboBudgetExhausted(reqBody.Model) {
+		body = h.stripLegacyMediaBytes(body, augmented)
+		if h.comboBudgetExhausted(ctx, reqBody.Model) {
 			// The combo spent its call ceiling inside this window, so it is
 			// withheld rather than reordered: a budget exists to stop the spend
 			// behind the combo, not to try a different model next. The first
 			// member is served as a plain single-model request, which is the
 			// same shape the request would have had without the combo.
 			log.Info("combo", "budget ceiling reached, combo withheld", "combo", reqBody.Model)
-			h.recordComboBudgetCall(reqBody.Model)
+			h.recordComboBudgetCall(ctx, reqBody.Model)
 			h.handleSingleModel(ctx, w, body, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, false)
 			return
 		}
-		h.recordComboBudgetCall(reqBody.Model)
+		h.recordComboBudgetCall(ctx, reqBody.Model)
 		h.handleComboFallback(ctx, w, body, augmented, comboStrategy, reqBody.Stream, false, reqBody.Model, modelInfo.StickyLimit, injected...)
 		return
 	}
@@ -291,7 +315,7 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	if !strings.Contains(targetEntry, "/") && modelInfo != nil && modelInfo.Provider != "" {
 		targetEntry = modelInfo.Provider + "/" + modelInfo.Model
 	}
-	augmented, strat := h.AugmentModelsWithCapacityAdapter([]string{targetEntry}, requiredCaps, requestKeyID(r))
+	augmented, strat := h.AugmentModelsWithCapacityAdapter(ctx, []string{targetEntry}, requiredCaps, requestKeyID(r))
 	// The capacity pool can prepend a capable model from a provider the
 	// client excluded, so the augmented list faces the same preference
 	// filter the target already passed.
@@ -300,7 +324,7 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	augmented = filtered
-	body = maybeStripLegacyMediaBytes(body, augmented)
+	body = h.stripLegacyMediaBytes(body, augmented)
 	if len(augmented) > 1 {
 		injected := augmented[:len(augmented)-1]
 		log.Info("chat", "capacity adapter auto-switch", "target", reqBody.Model, "switched_to", augmented[0], "caps", keysString(requiredCaps))
@@ -324,8 +348,8 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 // absent from the combo appeared to leak out of it. An augmented list is
 // therefore governed by the adapter's own strategy; the combo's strategy
 // applies only when nothing was injected.
-func (h *ChatHandler) applyCapacityAdapter(comboModels []string, required map[string]bool, comboStrategy, requestedModel, keyID string) ([]string, string, []string) {
-	augmented, adapterStrategy := h.AugmentModelsWithCapacityAdapter(comboModels, required, keyID)
+func (h *ChatHandler) applyCapacityAdapter(ctx context.Context, comboModels []string, required map[string]bool, comboStrategy, requestedModel, keyID string) ([]string, string, []string) {
+	augmented, adapterStrategy := h.AugmentModelsWithCapacityAdapter(ctx, comboModels, required, keyID)
 	if len(augmented) == len(comboModels) {
 		return augmented, comboStrategy, nil
 	}
@@ -341,10 +365,16 @@ func (h *ChatHandler) applyCapacityAdapter(comboModels []string, required map[st
 // handleSingleModel resolves a single ModelInfo and forwards the request upstream.
 func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWriter, body []byte, modelInfo *ModelInfo, isStream bool, translateResponse bool) {
 	cw := newCommittedResponseWriter(w)
-	var upstreamBody map[string]any
-	if err := json.Unmarshal(body, &upstreamBody); err != nil {
-		handlerutil.WriteJSONError(cw, http.StatusBadRequest, "failed to parse request body")
-		return
+	// The capability scan's decode rides ctx when nothing rewrote the body
+	// since; take it once instead of decoding the MB-class body again. Any
+	// rewrite in between (a trim, a media strip, a token saver) leaves the
+	// holder stale and this decode runs as before.
+	upstreamBody, shared := takeChatBodyDecode(ctx, body)
+	if !shared {
+		if err := json.Unmarshal(body, &upstreamBody); err != nil {
+			handlerutil.WriteJSONError(cw, http.StatusBadRequest, "failed to parse request body")
+			return
+		}
 	}
 	// The client's model id is the jailbreak key; rewrite the body to the
 	// resolved upstream model first, then inject against the original id.
@@ -357,6 +387,12 @@ func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWrit
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, "failed to marshal upstream request")
 		return
 	}
+	// The rewrite's map is the decode of the bytes it just produced, so
+	// re-stash it for the outbound filter: on this plain path the filter
+	// takes that decode instead of paying a third full-body decode. A stage
+	// in between that rewrites the bytes leaves the holder stale, and the
+	// filter decodes as before.
+	ctx = withChatBodyDecodeMap(ctx, upstreamJSON, upstreamBody)
 
 	result := h.handleAccountFallback(ctx, cw, modelInfo.Provider, modelInfo.Model, modelInfo.ConnectionID, upstreamJSON, isStream, translateResponse, "/v1/chat/completions")
 	if result != nil {

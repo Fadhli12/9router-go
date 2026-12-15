@@ -69,6 +69,9 @@ func TestKiroEndpointsOrdering(t *testing.T) {
 	})
 }
 
+// The shared KiroTokenType lives in providers so the request path and the live
+// catalog refresh cannot drift (the catalog sends no TokenType at all without
+// it, and an API-key credential then 400s Invalid profileArn).
 func TestKiroTokenType(t *testing.T) {
 	tests := []struct {
 		authMethod string
@@ -81,12 +84,8 @@ func TestKiroTokenType(t *testing.T) {
 		{authMethod: "", want: ""},
 	}
 	for _, tt := range tests {
-		psd := map[string]any{}
-		if tt.authMethod != "" {
-			psd["authMethod"] = tt.authMethod
-		}
-		if got := kiroTokenType(psd); got != tt.want {
-			t.Errorf("kiroTokenType(%q) = %q, want %q", tt.authMethod, got, tt.want)
+		if got := providers.KiroTokenType(tt.authMethod); got != tt.want {
+			t.Errorf("KiroTokenType(%q) = %q, want %q", tt.authMethod, got, tt.want)
 		}
 	}
 }

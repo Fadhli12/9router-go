@@ -193,6 +193,14 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 		fetch = func(ctx context.Context, token string) []LiveModel {
 			return h.fetchZedLiveCatalog(ctx, conn, connData, token)
 		}
+	case providerID == "codex":
+		// The Codex CLI's own model list: what this account may run, with
+		// the windows and reasoning levels the backend states. It replaces
+		// the static registry for the connection, so a model released after
+		// the last gateway build appears without a new release (#2255).
+		fetch = func(ctx context.Context, token string) []LiveModel {
+			return h.fetchCodexLiveCatalog(ctx, conn, connData, token)
+		}
 	case providers.ResolveAlias(providerID) == commandcodeCatalogProvider:
 		// The CLI feed, not the public /v1/models list: only it carries the
 		// per-model `hidden` flag and the windows the provider enforces.
@@ -208,6 +216,13 @@ func (h *ChatHandler) resolveLiveCatalog(ctx context.Context, conn *models.Provi
 	case providerID == "opencode" || providerID == "oc":
 		fetch = func(ctx context.Context, _ string) []LiveModel {
 			return h.fetchOpenCodeLiveCatalog(ctx, conn, connData)
+		}
+	case providerID == "minimax":
+		// The direct API-key lane resolves its catalogue live from both
+		// authenticated MiniMax feeds (upstream bf0ad380a). minimax-cn keeps
+		// the static catalogue, mirroring upstream's resolver table.
+		fetch = func(ctx context.Context, token string) []LiveModel {
+			return h.fetchMiniMaxLiveCatalog(ctx, conn, connData, token)
 		}
 	case providerID == "anthropic":
 		fetch = func(ctx context.Context, token string) []LiveModel {

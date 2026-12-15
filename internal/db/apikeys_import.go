@@ -82,6 +82,12 @@ func (r *Repo) ImportApiKey(ctx context.Context, p ImportApiKeyParams) (ImportAp
 		return ImportApiKeyResult{}, fmt.Errorf("import api key: %w: the key is reserved for %s", ErrApiKeyImportConflict, reservedApiKeyEnv)
 	}
 
+	// Resolve the apiKeys column set before the transaction opens: the probe
+	// may borrow a second pool connection, and with a pool of one it would
+	// wait forever on the connection this transaction holds. The answer is
+	// cached per Repo, so importReadBack's in-transaction call is a memory
+	// read.
+	_ = r.apiKeyColumnsFor()
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return ImportApiKeyResult{}, fmt.Errorf("import api key %s: begin transaction: %w", id, err)

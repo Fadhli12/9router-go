@@ -18,9 +18,15 @@ var errNoSuchApiKey = errors.New("no such api key")
 // Legacy plaintext path; hashed rows are resolved through
 // FindApiKeyByLookup plus an argon2id verification.
 func (r *Repo) ValidateApiKey(key string) (bool, error) {
+	return r.ValidateApiKeyContext(context.Background(), key)
+}
+
+// ValidateApiKeyContext is ValidateApiKey with a request-scoped context so an
+// abandoned request does not keep its auth lookup running.
+func (r *Repo) ValidateApiKeyContext(ctx context.Context, key string) (bool, error) {
 	var active int
-	err := r.db.QueryRow("SELECT isActive FROM apiKeys WHERE key = ? LIMIT 1", key).Scan(&active)
-	if err == sql.ErrNoRows {
+	err := r.db.QueryRowContext(ctx, "SELECT isActive FROM apiKeys WHERE key = ? LIMIT 1", key).Scan(&active)
+	if isNoRows(err) {
 		return false, nil
 	}
 	if err != nil {
@@ -35,7 +41,7 @@ const apiKeyColumns = `SELECT id, key, name, machineId, isActive, createdAt,
 	keyHash, lookupHash, keyDisplay,
 	expiresAt, lastUsedAt, usedCount, metadata, planId, maxConcurrent, allowedProviders,
 	limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff,
-	rateLimitRPH, rateLimitRPD`
+	rateLimitRPH, rateLimitRPD, note`
 
 // apiKeyColumnsLegacy is the pre-F-2 read: everything above except the five
 // budget columns.
@@ -105,15 +111,22 @@ func detectApiKeyColumnSet(sqlDB *sql.DB) int {
 		return 0
 	}
 	for i, set := range apiKeyColumnSets {
-		if set.marker == "" || present[set.marker] {
+		// present is keyed in lower case: PostgreSQL folds unquoted
+		// identifiers, so the declared camelCase markers arrive lowercased.
+		if set.marker == "" || present[strings.ToLower(set.marker)] {
 			return i
 		}
 	}
 	return len(apiKeyColumnSets) - 1
 }
 
-// apiKeysColumns reports the column names on the apiKeys table.
+// apiKeysColumns reports the column names on the apiKeys table, keyed in
+// lower case so both engines answer the same shape: SQLite preserves the
+// declared camelCase names, PostgreSQL folds unquoted identifiers to lower.
 func apiKeysColumns(sqlDB *sql.DB) (map[string]bool, error) {
+	if engineOfHandle(sqlDB) == EnginePostgres {
+		return pgApiKeysColumns(sqlDB)
+	}
 	rows, err := sqlDB.QueryContext(context.Background(), `PRAGMA table_info(apiKeys)`)
 	if err != nil {
 		return nil, fmt.Errorf("probe apiKeys columns: %w", err)
@@ -127,10 +140,37 @@ func apiKeysColumns(sqlDB *sql.DB) (map[string]bool, error) {
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
 			return nil, fmt.Errorf("scan apiKeys columns: %w", err)
 		}
-		present[name] = true
+		present[strings.ToLower(name)] = true
 	}
 	// A mid-iteration failure would otherwise report a half-read column set,
 	// which degrades every key read to the legacy query.
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate apiKeys columns: %w", err)
+	}
+	return present, nil
+}
+
+// pgApiKeysColumns is apiKeysColumns on PostgreSQL. PRAGMA table_info is a
+// SQLite-only statement: on PostgreSQL it is a syntax error, and a failed
+// statement inside a transaction aborts it (25P02). information_schema
+// answers the same question on this engine, and pgColumnExists already
+// probes it this way for the schema bootstrap.
+func pgApiKeysColumns(sqlDB *sql.DB) (map[string]bool, error) {
+	rows, err := sqlDB.QueryContext(context.Background(),
+		`SELECT column_name FROM information_schema.columns
+		 WHERE lower(table_name) = lower('apiKeys')`)
+	if err != nil {
+		return nil, fmt.Errorf("probe apiKeys columns: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	present := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, fmt.Errorf("scan apiKeys columns: %w", err)
+		}
+		present[strings.ToLower(name)] = true
+	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate apiKeys columns: %w", err)
 	}
@@ -164,6 +204,9 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 	var budgetPeriod string
 	var isActive any
 	var alertPct, hardCutoff int
+	// The note column arrived in the same EnsureAdditiveColumns pass as the
+	// budget columns, so it is scanned only when the full set is selected.
+	var noteVal sql.NullString
 	dest = []any{&k.ID, &k.Key, &nameVal, &machineVal, &isActive, &k.CreatedAt}
 	if withRateLimit {
 		dest = append(dest, &rateRPM, &rateTPM, &rateConc, &tokenQuota, &queueTimeout)
@@ -186,6 +229,8 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 		// one has all of them. Appending them here keeps the destination count
 		// equal to apiKeyColumns' column count.
 		dest = append(dest, &rateRPH, &rateRPD)
+		// The note column is added by the same pass (issue #2318).
+		dest = append(dest, &noteVal)
 	}
 	apply = func() {
 		switch v := isActive.(type) {
@@ -219,6 +264,9 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 			if rateRPD.Valid {
 				v := int(rateRPD.Int64)
 				k.RateLimitRPD = &v
+			}
+			if noteVal.Valid {
+				k.Note = &noteVal.String
 			}
 			k.LimitMicros = limitMicros
 			k.LimitTokens = limitTokens
@@ -292,26 +340,41 @@ func applyApiKeyNulls(k *models.APIKey, nameVal, machineVal sql.NullString,
 // Kept for legacy rows whose `key` column still holds the secret; hashed
 // rows have a blank `key` and are found via FindApiKeyByLookup.
 func (r *Repo) GetApiKeyByKey(key string) (*models.APIKey, error) {
-	return r.queryApiKey("FROM apiKeys WHERE key = ? LIMIT 1", key)
+	return r.GetApiKeyByKeyContext(context.Background(), key)
+}
+
+// GetApiKeyByKeyContext is the request-scoped form of GetApiKeyByKey.
+func (r *Repo) GetApiKeyByKeyContext(ctx context.Context, key string) (*models.APIKey, error) {
+	return r.queryApiKeyContext(ctx, "FROM apiKeys WHERE key = ? LIMIT 1", key)
 }
 
 // FindApiKeyByLookup retrieves an APIKey by its SHA-256 lookup hash (F-6).
 // This is the primary lookup path for hashed rows; it never compares
 // plaintext. It returns (nil, nil) when no row matches.
 func (r *Repo) FindApiKeyByLookup(lookupHash string) (*models.APIKey, error) {
+	return r.FindApiKeyByLookupContext(context.Background(), lookupHash)
+}
+
+// FindApiKeyByLookupContext is FindApiKeyByLookup with a request-scoped context.
+func (r *Repo) FindApiKeyByLookupContext(ctx context.Context, lookupHash string) (*models.APIKey, error) {
 	if lookupHash == "" {
 		return nil, nil
 	}
-	return r.queryApiKey("FROM apiKeys WHERE lookupHash = ? LIMIT 1", lookupHash)
+	return r.queryApiKeyContext(ctx, "FROM apiKeys WHERE lookupHash = ? LIMIT 1", lookupHash)
 }
 
 // queryApiKey runs a single-row apiKeys read and maps the scanned columns.
 func (r *Repo) queryApiKey(whereClause string, arg string) (*models.APIKey, error) {
+	return r.queryApiKeyContext(context.Background(), whereClause, arg)
+}
+
+// queryApiKeyContext runs a single-row apiKeys read on the caller's context.
+func (r *Repo) queryApiKeyContext(ctx context.Context, whereClause string, arg string) (*models.APIKey, error) {
 	var apiKey models.APIKey
 	columns := r.apiKeyColumnsFor()
 	dest, apply := apiKeyScan(&apiKey, columns)
-	err := r.db.QueryRowContext(context.Background(), columns+" "+whereClause, arg).Scan(dest...)
-	if err == sql.ErrNoRows {
+	err := r.db.QueryRowContext(ctx, columns+" "+whereClause, arg).Scan(dest...)
+	if isNoRows(err) {
 		return nil, nil
 	}
 	if err != nil {

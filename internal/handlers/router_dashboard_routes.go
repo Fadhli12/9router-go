@@ -39,6 +39,8 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 		// handler (dashboard/playground.go), so the turn takes the same
 		// dispatch path as public traffic.
 		dashH.ChatH = chatH
+		// Dashboard ban checks must use the same engine as public traffic.
+		dashH.ChatProbe = chatH
 	}
 	ssoH := sso.NewHandler(repo)
 
@@ -92,6 +94,11 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// a route added to that table alone 404s on a production boot.
 	r.Get("/api/minimax/checkins", dashH.HandleGetMiniMaxCheckins)
 	r.Post("/api/minimax/checkins/{connectionId}", dashH.HandleMiniMaxCheckinNow)
+	// AutoClaw daily sign-in claim, the MiniMax shape above: the Quota
+	// Tracker's Claim button is a dashboard action, so it must answer the
+	// dashboard session gate, not RequireApiKey.
+	r.Get("/api/autoclaw/checkins", dashH.HandleGetAutoClawCheckins)
+	r.Post("/api/autoclaw/checkins/{connectionId}", dashH.HandleAutoClawCheckinNow)
 	r.Get("/api/usage/providers", dashH.HandleGetUsageProviders)
 	// Usage per client API key. Registered before the {connectionId} route:
 	// chi matches in order, so a route added after it would be read as a
@@ -107,6 +114,10 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// GLM Reset Cards (Z.ai international)
 	r.Get("/api/usage/{connectionId}/glm-reset-cards", dashH.HandleGetGLMResetCards)
 	r.Post("/api/usage/{connectionId}/glm-reset-cards", dashH.HandleRedeemGLMResetCard)
+	// ZCode claimable plan campaign (e.g. Weekend Build). The GET lists what the
+	// account may claim; the POST spends it, so it is guarded in the handler.
+	r.Get("/api/usage/{connectionId}/zcode-claim", dashH.HandleGetZcodeClaimable)
+	r.Post("/api/usage/{connectionId}/zcode-claim", dashH.HandleClaimZcodePlan)
 	// Claude reset credits (cedar_ember grants)
 	r.Get("/api/usage/{connectionId}/claude-reset-credits", dashH.HandleListClaudeResetCredits)
 	r.Post("/api/usage/{connectionId}/claude-reset-credits/consume", dashH.HandleConsumeClaudeResetCredit)
@@ -218,6 +229,13 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 
 	r.Get("/api/combos", dashH.HandleGetCombos)
 	r.Post("/api/combos", dashH.HandleCreateCombo)
+	// Variants: variant-based prompt injection. Each variant resolves through
+	// a generated single-member combo of the same name (POST /api/variants),
+	// and the combo is kept in sync by every write here and by the generic
+	// combo writers, which refuse a kind="variant" row of their own.
+	r.Post("/api/variants", dashH.HandleCreateVariant)
+	r.Put("/api/variants/{name}", dashH.HandleUpdateVariant)
+	r.Delete("/api/variants/{name}", dashH.HandleDeleteVariant)
 	r.Post("/api/combos/auto-free", dashH.HandleAutoFreeCombo)
 	r.Post("/api/combos/auto-family", dashH.HandleAutoFamilyCombos)
 	r.Get("/api/combos/presets", dashH.HandleGetComboPresets)
@@ -301,6 +319,7 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Get("/api/media-providers/tts/minimax/voices", mediaH.HandleAudioVoices)
 	r.Get("/api/media-providers/tts/deepgram/voices", mediaH.HandleAudioVoices)
 	r.Get("/api/media-providers/tts/elevenlabs/voices", mediaH.HandleAudioVoices)
+	r.Get("/api/media-providers/tts/elevenlabs/models", mediaH.HandleElevenLabsTTSModels)
 	r.Put("/api/models/disabled/{provider}", dashH.HandleSaveDisabledModels)
 	r.Post("/api/models/auto-disable", dashH.HandleAutoDisableModels)
 	r.Get("/api/models/health", dashH.HandleGetModelHealth)

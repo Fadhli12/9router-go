@@ -242,9 +242,7 @@ func (h *MediaHandler) tryElevenLabsTTSConn(
 
 	if h.Repo != nil {
 		_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
-		if !handlerutil.IsProbeContext(r.Context()) {
-			_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, modelInfo.Model)
-		}
+		h.clearMediaAccountStateOnSuccess(r, conn.ID, modelInfo.Model)
 	}
 	h.trackTTSUsage("elevenlabs", modelInfo.Model)
 	wtFmt := respFmt
