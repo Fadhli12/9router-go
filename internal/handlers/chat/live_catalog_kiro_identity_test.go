@@ -49,8 +49,9 @@ func TestFetchKiroLiveCatalogSendsSharedIDEIdentity(t *testing.T) {
 	if gotAmzUA != wantAmzUA {
 		t.Errorf("x-amz-user-agent = %q, want %q", gotAmzUA, wantAmzUA)
 	}
-	if !strings.Contains(gotUA, "api/codewhispererruntime#1.0.0 m/N,E KiroIDE-1.4.154-") {
-		t.Error("User-Agent must name the runtime SDK client and KiroIDE-1.4.154")
+	wantRuntimeVersion := "api/codewhispererruntime#1.0.0 m/N,E KiroIDE-" + kiroidentity.ActiveIDEVersion() + "-"
+	if !strings.Contains(gotUA, wantRuntimeVersion) {
+		t.Errorf("User-Agent must contain %q", wantRuntimeVersion)
 	}
 	if !strings.HasSuffix(gotUA, kiroidentity.MachineID(accessToken)) {
 		t.Error("User-Agent must end in the sha256 machine id of the account seed")
