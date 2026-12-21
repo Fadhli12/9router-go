@@ -41,7 +41,9 @@ const apiKeyColumns = `SELECT id, key, name, machineId, isActive, createdAt,
 	keyHash, lookupHash, keyDisplay,
 	expiresAt, lastUsedAt, usedCount, metadata, planId, maxConcurrent, allowedProviders,
 	limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff,
-	rateLimitRPH, rateLimitRPD, note`
+	rateLimitRPH, rateLimitRPD, note, defaultTag,
+	maxBudgetPerSession, maxIterations, requireSessionID,
+	tempBudgetIncreaseMicros, tempBudgetExpiry`
 
 // apiKeyColumnsLegacy is the pre-F-2 read: everything above except the five
 // budget columns.
@@ -197,6 +199,16 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 	var maxConcurrent sql.NullInt64
 	var allowedProviders sql.NullString
 	var planID sql.NullString
+	var defaultTag sql.NullString
+	// #2721 per-session caps. maxBudgetPerSession is plain int64 like
+	// limitMicros (0 is the meaningful "not set"); the other two are INTEGER
+	// 0/1-style columns read as counts/flags.
+	var sessBudgetMicros int64
+	var sessMaxIters, sessRequireID int
+	// #2723 temporary top-up: the same "0 is not set" convention as the
+	// session budget, with the expiry stored verbatim RFC3339 ('' = none).
+	var tempRaiseMicros int64
+	var tempExpiry string
 	// F-2 per-period budget. limitMicros and limitTokens are plain int64 on
 	// the model rather than pointers: 0 is the meaningful "not set" value, so
 	// there is no NULL to preserve.
@@ -231,6 +243,12 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 		dest = append(dest, &rateRPH, &rateRPD)
 		// The note column is added by the same pass (issue #2318).
 		dest = append(dest, &noteVal)
+		// The per-key default tag rides the same additive pass (#2716).
+		dest = append(dest, &defaultTag)
+		// The per-session caps ride the same additive pass (#2721).
+		dest = append(dest, &sessBudgetMicros, &sessMaxIters, &sessRequireID)
+		// The temporary top-up rides the same additive pass (#2723).
+		dest = append(dest, &tempRaiseMicros, &tempExpiry)
 	}
 	apply = func() {
 		switch v := isActive.(type) {
@@ -273,6 +291,14 @@ func apiKeyScan(k *models.APIKey, columns string) (dest []any, apply func()) {
 			k.BudgetPeriod = budgetPeriod
 			k.AlertPct = alertPct
 			k.HardCutoff = hardCutoff != 0
+			if defaultTag.Valid {
+				k.DefaultTag = defaultTag.String
+			}
+			k.MaxBudgetPerSession = sessBudgetMicros
+			k.MaxIterations = sessMaxIters
+			k.RequireSessionID = sessRequireID != 0
+			k.TempBudgetIncreaseMicros = tempRaiseMicros
+			k.TempBudgetExpiry = tempExpiry
 		}
 	}
 	return dest, apply

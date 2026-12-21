@@ -13,12 +13,12 @@ import (
 	"9router/proxy/internal/constants"
 	json "9router/proxy/internal/fastjson"
 	"9router/proxy/internal/guardrails"
+	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/jsonfence"
 	"9router/proxy/internal/log"
 	internalproxy "9router/proxy/internal/proxy"
 	"9router/proxy/internal/proxy/executor"
-	"9router/proxy/internal/semanticcache"
 	"9router/proxy/internal/shutdown"
 	"9router/proxy/internal/translator"
 )
@@ -74,7 +74,21 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 		// OpenAI-compatible clients mid-turn (upstream 95c9d03e).
 		toolFill := internalproxy.NewStreamToolCallIDFill()
 		var streamUsage *translator.OpenAIUsage
+		// Terminal tracking mirrors sseCopier: a stream whose upstream ends
+		// without its closing frames must not present truncated text as a
+		// complete answer (issue #2914). claudeShaped marks the Claude-native
+		// passthrough lane, whose client needs an Anthropic-shaped close.
+		hasTerminal, hasDone, claudeShaped, relayed := false, false, false, false
 		err := internalproxy.ScanStream(upstream, func(payload []byte) {
+			relayed = true
+			if bytes.Contains(payload, []byte(`"message_start"`)) {
+				claudeShaped = true
+			}
+			if bytes.Equal(bytes.TrimSpace(payload), []byte("[DONE]")) {
+				hasDone = true
+			} else if internalproxy.SSEPayloadHasTerminalToken(payload) {
+				hasTerminal = true
+			}
 			if patched, changed := toolFill.Fill(payload); changed {
 				payload = patched
 			}
@@ -104,6 +118,9 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 				}
 			}
 		})
+		if relayed && !hasDone {
+			closePassthroughStream(hw, flusher, &metrics.ResponseBuf, claudeShaped, hasTerminal, err)
+		}
 		if err != nil {
 			return err
 		}
@@ -120,6 +137,11 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 	// the client's context meter still moves and auto-compact can fire.
 	if est := translator.PromptEstimateFromContext(ctx); est > 0 {
 		translator.SeedStreamPromptEstimate(sessionKey, est)
+	}
+	// The pair the ledger prices the request with, so the terminal usage
+	// block stamps the same cost the usageHistory row records.
+	if seed := translator.PricingSeedFromContext(ctx); seed.Provider != "" && seed.Model != "" {
+		translator.SeedStreamPricing(sessionKey, seed.Provider, seed.Model)
 	}
 	defer func() {
 		if endChunk := translator.EnsureStreamClosed(sessionKey); len(endChunk) > 0 {
@@ -173,6 +195,43 @@ func (h *ChatHandler) handleStreamResponse(ctx context.Context, w http.ResponseW
 		translator.SetUsage(ctx, usage)
 	}
 	return err
+}
+
+// claudeMessageStopTerminal closes a Claude-native passthrough stream whose
+// upstream ended without one: a strict Anthropic client reports a malformed
+// stream unless message_stop arrives (issue #2914).
+const claudeMessageStopTerminal = "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+// closePassthroughStream writes the closing frames a passthrough relay's
+// upstream ended without, so a strict client never reads truncated text as a
+// complete answer (issue #2914, mirroring sseCopier.finish/abort). The relay's
+// own frames are always blank-line terminated, so no separator is needed.
+func closePassthroughStream(hw *internalproxy.HeartbeatWriter, flusher http.Flusher, buf *shared.ResponseBuf, claudeShaped, hasTerminal bool, cause error) {
+	var frames []byte
+	switch {
+	case claudeShaped:
+		if hasTerminal {
+			return
+		}
+		code, message := internalproxy.ClassifyStreamAbort(cause)
+		frames = internalproxy.BuildStreamErrorBytes(code, message, internalproxy.SSEFormatClaude)
+		frames = append(frames, claudeMessageStopTerminal...)
+	case cause != nil:
+		// The OpenAI error frame already carries the closing [DONE].
+		code, message := internalproxy.ClassifyStreamAbort(cause)
+		frames = internalproxy.BuildStreamErrorBytes(code, message, internalproxy.SSEFormatOpenAI)
+	case hasTerminal:
+		frames = []byte(internalproxy.SSEDoneFrame)
+	default:
+		frames = []byte(internalproxy.SSETruncatedTerminal + internalproxy.SSEDoneFrame)
+	}
+	if buf != nil {
+		_, _ = buf.Write(frames)
+	}
+	_, _ = hw.Write(frames)
+	if flusher != nil {
+		flusher.Flush()
+	}
 }
 
 // sseToClaudeJSON aggregates OpenAI SSE chunks into a single chat.completion JSON for forced-SSE handling.
@@ -380,6 +439,20 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		return guardrailBlockedError()
 	}
 	body = filtered
+	// Operator post-call hooks (issue #2715): observe or rewrite the answer
+	// after the guardrail pass and before any client dialect is rendered, so
+	// a hook sees the model's own words and its mutation reaches both write
+	// paths. A blocking hook failure withholds the answer. The stage rides
+	// the context from the dispatch site; no stage means no hooks configured.
+	if hookStage := guardrails.HookStageFromContext(ctx); hookStage != nil {
+		var hooked []byte
+		var herr error
+		hooked, herr = hookStage.RunPost(ctx, body)
+		if herr != nil {
+			return herr
+		}
+		body = hooked
+	}
 	// A model asked for machine-readable JSON may still answer with a ```json
 	// fence. Unwrap it here — after the guardrail has seen the model's own
 	// words, before either write path hands bytes to the client — so the
@@ -411,18 +484,13 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 			// under `usage`, so ParseResponseUsage finds nothing there.
 			translator.SetUsage(ctx, usage)
 		}
-		if h.SemanticCache != nil && h.SemanticCache.Enabled() {
-			if cachedReq := semanticcache.CachedRequestFromContext(ctx); cachedReq != nil {
-				_ = h.SemanticCache.Store(ctx, cachedReq, body, "application/json")
-			}
-		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 		return nil
 	}
 
-	translated, usage, err := translator.TranslateOpenAIToClaude(body)
+	translated, usage, err := translator.TranslateOpenAIToClaude(body, translator.PricingSeedFromContext(ctx))
 	if err == nil && usage != nil {
 		translator.SetUsage(ctx, usage)
 	}
@@ -434,11 +502,6 @@ func (h *ChatHandler) handleJSONResponse(ctx context.Context, w http.ResponseWri
 		log.Error("json", "translate error", "msg", errMsg)
 		handlerutil.WriteJSONError(w, http.StatusBadGateway, errMsg)
 		return errors.New(errMsg)
-	}
-	if h.SemanticCache != nil && h.SemanticCache.Enabled() {
-		if cachedReq := semanticcache.CachedRequestFromContext(ctx); cachedReq != nil {
-			_ = h.SemanticCache.Store(ctx, cachedReq, translated, "application/json")
-		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

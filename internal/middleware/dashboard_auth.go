@@ -65,7 +65,15 @@ func IsAlwaysProtectedPath(path string) bool {
 		// Blocklist management is an operator control: a client API key handed
 		// to a tenant must never ban or unban IPs, and an install with login
 		// disabled must not expose it to anyone who can reach the port.
-		"/api/blocked-ips":
+		"/api/blocked-ips",
+		// Lockout management is the same class of operator control: lifting a
+		// login lockout re-opens the login route for that IP, so a client API
+		// key must never do it. TOTP second factor (#2663) is the same class:
+		// enabling it locks password login behind an authenticator code and
+		// the setup response carries the pending secret, so a client API key
+		// must never reach it — an install with login disabled included.
+		"/api/security/lockouts",
+		"/api/auth/totp":
 		return true
 	default:
 		return false

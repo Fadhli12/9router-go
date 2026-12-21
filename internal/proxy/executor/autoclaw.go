@@ -179,7 +179,7 @@ func ForwardAutoclaw(w http.ResponseWriter, req *Request) error {
 		defer func() { _ = stream.Close() }()
 		var streamUsage *translator.OpenAIUsage
 		return proxy.SSECopy(w, stream, flusher, func(chunk []byte) {
-			markTTFT(req, req.StartTime)
+			markTTFT(req.TTFT, req.StartTime)
 			if req.Ctx != nil {
 				streamUsage = captureUsageFromSSEChunk(req.Ctx, streamUsage, chunk)
 			}
@@ -207,6 +207,15 @@ func ForwardAutoclaw(w http.ResponseWriter, req *Request) error {
 			return proxy.UpstreamFailure(http.StatusBadGateway, proxy.NoCompletionInStream)
 		}
 		raw = folded
+	}
+	// A 200 whose body is an error envelope is a failed turn, not a served
+	// one. AutoClaw reports a spent points bucket that way (business code
+	// 810000, "Insufficient points" inside the SSE stream): relaying the
+	// folded `{"error": ...}` as a 200 recorded a success, cleared the
+	// account's rotation state, and left the dashboard showing no error
+	// while every retry hit the same drained bucket.
+	if err := proxy.EmptyUpstreamError(raw); err != nil {
+		return err
 	}
 	// The folded body carries the upstream's real usage, including the
 	// cached-prompt count. The streaming path captures it per chunk; this

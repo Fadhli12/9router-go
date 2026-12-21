@@ -2,6 +2,7 @@ package chat
 
 import (
 	json "9router/proxy/internal/fastjson"
+	"9router/proxy/internal/guardrails"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/jsonfence"
 	"9router/proxy/internal/log"
@@ -64,6 +65,14 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// keys, resolution, translation, upstream dispatch — sees one body that
 	// no longer carries the client-only field.
 	prefs, body := takeProviderPreferences(body)
+	// Opt-in prompt templates (issue #2706): a message whose whole content is
+	// template://<slug> expands here, before anything keys on the body — the
+	// caches and resolution must see the expanded content, not the ref.
+	expanded, ok := h.expandChatTemplatesOr400(w, body)
+	if !ok {
+		return
+	}
+	body = expanded
 	// The steer's canonical bytes: both cache keys fold them in, so a
 	// request steered away from a provider can never be answered by an
 	// entry that provider produced.
@@ -118,6 +127,9 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		sessionID = claudeSessionIDFromBody(body)
 	}
 	ctx := handlerutil.WithSessionID(r.Context(), sessionID)
+	// #2712: the run tag rides the same context the session id does, so the
+	// usage bundle below persists it with the request's row.
+	ctx = handlerutil.WithRunTag(ctx, r.Header.Get(handlerutil.RunTagHeader))
 	// One settings read, one model resolution, one jailbreak lookup per
 	// request: every later helper that needs any of them takes it from these
 	// holders instead of querying SQLite again.
@@ -142,12 +154,25 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// request parked in a combo fallback or a slow upstream still expires.
 	ctx, cancelDeadline := WithTotalRequestDeadline(ctx, h.totalRequestTimeout(ctx))
 	defer cancelDeadline()
+	// Exclusive-lease headers: the owner identity and the generation fence
+	// ride the request, and the lease it claims is released when the request
+	// ends (spec: src/lib/exclusiveLeaseIsolation.ts).
+	ctx, leaseErr := withExclusiveLeaseRequest(ctx, r, requestKey(r))
+	if leaseErr != nil {
+		writeLeaseRefusal(w, leaseErr)
+		return
+	}
+	defer releaseExclusiveLeaseFromContext(ctx)
 	ctx = executor.WithCodexLiteHeader(ctx, r.Header.Get(executor.CodexResponsesLiteHeader))
 	// X-9Router-Token-Saver: off|0|false|bypass opts the whole request out of
 	// every token saver; the flag travels on ctx to applyTokenSavers.
 	if isTokenSaverBypassValue(r.Header.Get("X-9Router-Token-Saver")) {
 		ctx = WithTokenSaverBypass(ctx)
 	}
+	// Helicone-Omit-Request/Omit-Response (#2691): the caller can stop this
+	// request's bodies from being stored; the flags travel on ctx to
+	// logUsage/LogFailure.
+	ctx = withLogOmission(ctx, r)
 	// Provider-scope limit state travels with the request: what one attempt
 	// learns (this provider is full) must steer the next one, and must not
 	// outlive the request (docs/provider-limits-plan.md D7).
@@ -171,6 +196,16 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	if jsonfence.Wants(body) {
 		ctx = jsonfence.With(ctx)
 	}
+	// Response JSON-schema validation (#2719): a request carrying
+	// response_format json_schema arms the outbound check. The schema is
+	// compiled here, where the client's own body is in hand — later stages
+	// may downgrade json_schema to json_object for providers that cannot
+	// honor it, and the answer must still be judged against what the caller
+	// asked for. A request without a schema compiles nothing.
+	if rs := guardrails.CompileResponseSchemaFromBody(body); rs != nil {
+		rs.Audit = h.guardrailAudit()
+		ctx = guardrails.WithResponseSchema(ctx, rs)
+	}
 
 	// Check prompt/response cache for non-streaming requests before model
 	// resolution: a hit answers the turn without touching a provider, so it
@@ -187,6 +222,25 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 		ctx = semanticcache.WithSteer(ctx, steer)
 	}
 	ctx = withProviderPreferences(ctx, prefs)
+	// Request-level routing tags (issue #2677): metadata.tags narrows the
+	// connection pool; they ride ctx like the provider steer.
+	ctx = withRoutingTags(ctx, resolveRequestRoutingTags(body))
+	// Per-request cache controls (#2687): X-9Router-Cache no-cache|bypass|
+	// force-refresh|no-store plus TTL/namespace headers ride ctx into both
+	// cache layers, where they may only narrow what the operator allows.
+	cacheCtl := parseCacheControl(r.Header)
+	ctx = semanticcache.WithCacheControl(ctx, cacheCtl)
+	// Tag-based spend budgets (#2716): a tag whose ceiling is spent refuses
+	// here, before any dispatch or cache answer is written.
+	if h.enforceTagBudget(w, r, ctx) {
+		return
+	}
+	// Per-session budget and iteration caps (#2721): a key's per-session
+	// ceilings refuse here too, before any dispatch or cache answer is
+	// written — the same position the tag budget holds.
+	if h.enforceSessionCaps(w, r, ctx) {
+		return
+	}
 	if !reqBody.Stream && h.SemanticCache != nil && h.SemanticCache.Enabled() {
 		var openAIReq translator.OpenAIRequest
 		if err := json.Unmarshal(body, &openAIReq); err == nil {
@@ -220,19 +274,20 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// whole, and hashing it would mean buffering the response this layer exists
 	// to avoid.
 	if !reqBody.Stream && h.PromptCache != nil && h.TokenSaver != nil && h.TokenSaver.PromptCacheEnabled() {
-		// Exact identity is the RAW requested name plus every answer-semantic
-		// body member HashRequest reads. The normalized name would collapse a
-		// level suffix; the body's own model member is left out because the raw
-		// name is already an argument.
-		if key, ok := promptcache.HashRequest(requestedModel, body, steer); ok {
-			if entry, hit := h.PromptCache.Get(key); hit {
-				w.Header().Set("Content-Type", entry.ContentType)
-				w.Header().Set("X-Cache", "HIT")
-				w.Header().Set("X-Prompt-Cache", "exact")
-				w.WriteHeader(entry.StatusCode)
-				_, _ = w.Write(entry.Body)
-				log.Info("chat", "prompt cache hit", "model", requestedModel, "bytes", len(entry.Body))
-				return
+		// Use the raw requested name: normalization drops thinking-level suffixes.
+		if key, ok := promptcache.HashRequest(requestedModel, body, steer, cacheCtl.Namespace); ok {
+			// A bypass or force-refresh request skips the exact layer's
+			// lookup too — the capture below still stores the fresh answer.
+			if !cacheCtl.Bypass && !cacheCtl.ForceRefresh {
+				if entry, hit := h.PromptCache.Get(key); hit {
+					w.Header().Set("Content-Type", entry.ContentType)
+					w.Header().Set("X-Cache", "HIT")
+					w.Header().Set("X-Prompt-Cache", "exact")
+					w.WriteHeader(entry.StatusCode)
+					_, _ = w.Write(entry.Body)
+					log.Info("chat", "prompt cache hit", "model", requestedModel, "bytes", len(entry.Body))
+					return
+				}
 			}
 			// Store on the way out. The writer is only armed when the request is
 			// hashable, so a miss on an unhashable body never allocates a
@@ -240,7 +295,8 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 			capture := &cacheCaptureWriter{ResponseWriter: w}
 			w = capture
 			defer func() {
-				if capture.statusCode == http.StatusOK && capture.body.Len() > 0 {
+				// no-store opts this response out of the exact layer too.
+				if capture.statusCode == http.StatusOK && capture.body.Len() > 0 && !cacheCtl.NoStore {
 					// The per-entry cap is read from the cache rather than
 					// assumed here, so the two cannot disagree about what is
 					// storable.
@@ -255,6 +311,12 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	modelInfo, err := h.resolveModelForRequest(ctx, prefs, modelName)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	// Model-based spend budget (#2718): the resolved model's ceiling refuses
+	// here, after model resolution and before any dispatch or cache answer
+	// carries the request to a provider.
+	if h.enforceModelBudget(w, r, ctx, modelInfo, modelName) {
 		return
 	}
 	// Same session-slot lift as the Messages lane: a conversation-bound
@@ -297,6 +359,17 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 	// compares the bytes it is handed against the decoded ones and decodes
 	// for itself when they differ.
 	ctx = withChatBodyDecode(ctx, body)
+
+	// In-flight budget reservation (#2720): the estimated cost is held
+	// against every armed budget dimension before dispatch, so a concurrent
+	// request's check sees this request before the ledger settles it.
+	releaseBudgetHold, stop := h.reserveBudget(ctx, w, peekChatBodyDecode(ctx, body), modelInfo, modelName)
+	if stop {
+		return
+	}
+	if releaseBudgetHold != nil {
+		defer releaseBudgetHold()
+	}
 
 	var requiredCaps map[string]bool
 	if m := peekChatBodyDecode(ctx, body); m != nil {

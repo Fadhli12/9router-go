@@ -32,6 +32,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/quota"
 )
 
 // HeaderQuotaNames is providers.HeaderQuotaNames, aliased so callers in
@@ -280,8 +281,28 @@ func Capture(connectionID string, h http.Header, names HeaderQuotaNames) {
 
 // store is the process-local snapshot cache, keyed by connection id. It
 // mirrors the codex/antigravity quota caches in internal/handlers/chat:
-// bounded by the connection table, dropped on restart.
+// dropped on restart, and pruned of ids that stopped being updated —
+// connection removal has no hook here, so Update sweeps entries older
+// than snapshotRetention under its lock instead.
 var store = newStore()
+
+// snapshotRetention bounds how long a connection's last reading is kept.
+// Nothing removes an entry when a connection is deleted, so without a sweep
+// every id that ever carried a quota header would live until restart; a
+// reading this old is useless long before it expires — Snapshot.Fresh
+// already rejects readings older than a day when no reset was sent.
+const snapshotRetention = 7 * 24 * time.Hour
+
+// pruneStaleLocked drops readings older than snapshotRetention. Callers must
+// hold store.mu; the sweep rides Update so dead ids drain without a dedicated
+// goroutine, the way the antigravity quota caches sweep under their lock.
+func pruneStaleLocked(now time.Time) {
+	for id, snap := range store.snapshots {
+		if now.Sub(snap.UpdatedAt) > snapshotRetention {
+			delete(store.snapshots, id)
+		}
+	}
+}
 
 type quotaStore struct {
 	mu        sync.RWMutex
@@ -300,12 +321,29 @@ func Update(connectionID string, h http.Header, names HeaderQuotaNames) (Snapsho
 	}
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	now := time.Now().UTC()
+	pruneStaleLocked(now)
 	prev := store.snapshots[connectionID]
-	next, ok := Parse(h, names, prev, time.Now().UTC())
+	next, ok := Parse(h, names, prev, now)
 	if !ok {
 		return prev, false
 	}
 	store.snapshots[connectionID] = next
+	// Burn-rate observation (issue #2680): only a complete reading with a
+	// parseable reset observes — the estimator keys every rate on the window
+	// it applies to.
+	if next.HasTotal && next.HasUsed && next.Total > 0 && next.ResetAt != "" {
+		pct := 100 * (1 - next.Used/next.Total)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		if resetTs, err := time.Parse(time.RFC3339, next.ResetAt); err == nil {
+			quota.Observe(connectionID+"/daily", pct, resetTs, now)
+		}
+	}
 	return next, true
 }
 

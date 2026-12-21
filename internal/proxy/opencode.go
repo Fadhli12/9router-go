@@ -15,7 +15,7 @@ import (
 const (
 	// DefaultOpenCodeUA is the official OpenCode fingerprint User-Agent.
 	// OpenCode v2 fingerprint required by the free-tier /inference/openai/v1 API.
-	DefaultOpenCodeUA = "opencode/latest/2.5.1/cli"
+	DefaultOpenCodeUA = "opencode/latest/2.6.4/cli"
 
 	// DefaultOpenCodeV1UA is the pre-v2 identity kept by the keyed lanes
 	// (opencode-zen, opencode-go): upstream decolua/9router#4842 moves only
@@ -123,6 +123,9 @@ func StableOpenCodeSessionID(key string) string {
 		return entry.id
 	}
 	id := GenerateOpenCodeSessionID()
+	// Strip the key's old order positions before appending: a stale duplicate
+	// makes lazy eviction delete this LIVE entry through the old position.
+	removeOrder(key)
 	opencodeStableSessions[key] = opencodeStableEntry{id: id, lastUsed: now, uses: 1}
 	opencodeStableOrder = append(opencodeStableOrder, key)
 	for len(opencodeStableOrder) > opencodeStableSessionLimit {
@@ -131,6 +134,18 @@ func StableOpenCodeSessionID(key string) string {
 		delete(opencodeStableSessions, oldest)
 	}
 	return id
+}
+
+// removeOrder strips every occurrence of key from opencodeStableOrder, so the
+// slice holds each live map key exactly once. Callers hold opencodeStableMu.
+func removeOrder(key string) {
+	out := opencodeStableOrder[:0]
+	for _, k := range opencodeStableOrder {
+		if k != key {
+			out = append(out, k)
+		}
+	}
+	opencodeStableOrder = out
 }
 
 // ExpireStableOpenCodeSession retires the stable session minted for key, but
@@ -145,12 +160,7 @@ func ExpireStableOpenCodeSession(key, id string) bool {
 		return false
 	}
 	delete(opencodeStableSessions, key)
-	for i, k := range opencodeStableOrder {
-		if k == key {
-			opencodeStableOrder = append(opencodeStableOrder[:i], opencodeStableOrder[i+1:]...)
-			break
-		}
-	}
+	removeOrder(key)
 	return true
 }
 

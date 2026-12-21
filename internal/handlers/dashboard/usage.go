@@ -52,6 +52,14 @@ func setCachedUsage(repo *db.Repo, key string, data any) {
 	}
 }
 
+// writeCachedConnectionUsage adds burn-rate fields before publishing the
+// cached response so subsequent readers never observe a map being mutated.
+func (h *DashboardHandler) writeCachedConnectionUsage(w http.ResponseWriter, connID string, resp map[string]any) {
+	attachBurnRates(connID, resp)
+	setCachedUsage(h.Repo, connID, resp)
+	handlerutil.WriteJSON(w, http.StatusOK, resp)
+}
+
 // refuseTurnedOffConnection writes the typed refusal for an inactive
 // connection and reports whether it refused.
 //
@@ -153,12 +161,6 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		return
 	}
 
-	// In-memory cache hit: serve immediately (< 1ms) to eliminate redundant Google quota calls
-	if cached, ok := getCachedUsage(h.Repo, connID); ok {
-		handlerutil.WriteJSON(w, http.StatusOK, cached)
-		return
-	}
-
 	conn, err := h.Repo.GetProviderConnectionByID(connID)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -176,6 +178,20 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	if refuseTurnedOffConnection(w, conn) {
 		return
 	}
+	// A suspended Kiro provider must not reach the quota or credential
+	// refresh paths, even if the cache still holds an older successful read.
+	if providers.ResolveAlias(conn.Provider) == "kiro" {
+		if res, halted := kiroSuspensionResult(); halted {
+			writeConnectionUsage(w, connID, res.toResponse())
+			return
+		}
+	}
+
+	// A cache hit eliminates redundant upstream quota calls.
+	if cached, ok := getCachedUsage(h.Repo, connID); ok {
+		handlerutil.WriteJSON(w, http.StatusOK, cached)
+		return
+	}
 
 	var data map[string]any
 	if conn.Data != "" {
@@ -187,7 +203,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	// of an upstream request and a 250ms gate slot. Only a fresh, complete
 	// reading qualifies; anything else falls through to the fetcher below.
 	if snap, ok := headerquota.SnapshotFor(connID); ok && snap.Fresh(time.Now().UTC()) {
-		handlerutil.WriteJSON(w, http.StatusOK, headerQuotaResponse(conn.Provider, snap))
+		writeConnectionUsage(w, connID, headerQuotaResponse(conn.Provider, snap))
 		return
 	}
 
@@ -210,6 +226,13 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	}
 
 	readStartedAt := time.Now().UTC()
+	// A MiniMax Code desktop-lease connection stores no token of its own:
+	// borrow the desktop app's sign-in from the broker so the usage fetcher
+	// reads the account's quota instead of refusing the connection (upstream
+	// decolua/9router@201e81fb). The eligibility gate already accepts lease
+	// connections (connections.go); this is the fetch-side half.
+	applyMiniMaxLeaseForUsage(r.Context(), conn.Provider, conn.AuthType, data)
+
 	res, ok := fetchProviderUsage(r.Context(), conn.Provider, data)
 	// Upstream force-refreshes and retries exactly once here
 	// (src/app/api/usage/[connectionId]/route.js): a stored access token can age
@@ -229,9 +252,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 				h.recoverClaudeUsageLocks(r.Context(), conn, retried)
 				h.releaseRateLimitLocksOnUsage(r.Context(), connID, retried, readStartedAt)
 				h.releaseBillingHoldoutOnUsage(r.Context(), connID, retried, readStartedAt)
-				resp := retried.toResponse()
-				setCachedUsage(h.Repo, connID, resp)
-				handlerutil.WriteJSON(w, http.StatusOK, resp)
+				h.writeCachedConnectionUsage(w, connID, retried.toResponse())
 				return
 			}
 		}
@@ -241,9 +262,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		h.recoverClaudeUsageLocks(r.Context(), conn, res)
 		h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
 		h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
-		resp := res.toResponse()
-		setCachedUsage(h.Repo, connID, resp)
-		handlerutil.WriteJSON(w, http.StatusOK, resp)
+		h.writeCachedConnectionUsage(w, connID, res.toResponse())
 		return
 	}
 
@@ -267,9 +286,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 			res := fetchAntigravityDashboardUsage(ctx, accessToken, projectID)
 			h.releaseRateLimitLocksOnUsage(r.Context(), connID, res, readStartedAt)
 			h.releaseBillingHoldoutOnUsage(r.Context(), connID, res, readStartedAt)
-			resp := res.toResponse()
-			setCachedUsage(h.Repo, connID, resp)
-			handlerutil.WriteJSON(w, http.StatusOK, resp)
+			h.writeCachedConnectionUsage(w, connID, res.toResponse())
 			return
 		}
 	}
@@ -298,7 +315,7 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 		}
 	}
 
-	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{
+	writeConnectionUsage(w, connID, map[string]any{
 		"plan":   conn.Provider,
 		"quotas": respQuotas,
 	})

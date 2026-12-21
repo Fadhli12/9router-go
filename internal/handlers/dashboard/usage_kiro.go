@@ -250,6 +250,8 @@ func fetchKiroUsageWith(ctx context.Context, accessToken string, psd map[string]
 	if profileARN != "" {
 		qParams.Set("profileArn", profileARN)
 	}
+	// Share the client identity with inference and refresh. The seed is hashed
+	// by the identity helper, so no raw credential enters the identity headers.
 	seed := kiroidentity.Seed(psd, "", accessToken)
 	kiroUA, kiroAmzUA := kiroidentity.Headers(seed, "runtime")
 	base := map[string]string{

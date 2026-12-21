@@ -13,6 +13,8 @@ import cliEndpoints from './endpoints/cli.ts'
 import authEndpoints from './endpoints/auth.ts'
 import jailbreakEndpoints from './endpoints/jailbreak.ts'
 import skillsEndpoints from './endpoints/skills.ts'
+import chaosEndpoints from './endpoints/chaos.ts'
+import notificationsEndpoints from './endpoints/notifications.ts'
 
 import type {
   APIKey as BaseAPIKey,
@@ -22,6 +24,17 @@ import type {
 import { request } from './runtime'
 
 export type {
+  ModelRouteCheck,
+  ChaosConfig,
+  ChaosModelResult,
+  ChaosRunResult,
+  GuardrailStats,
+  LoginLockout,
+  SpamPeriod,
+  SpamRankingResponse,
+  TotpSetupResponse,
+  TotpStatus,
+  TrustEvent,
   DatabaseStats,
   PruneUsageResult,
   ProviderConnection,
@@ -170,6 +183,8 @@ export const api = {
   ...authEndpoints,
   ...jailbreakEndpoints,
   ...skillsEndpoints,
+  ...chaosEndpoints,
+  ...notificationsEndpoints,
 
   syncFromOmniRoute: () =>
     request<{

@@ -103,17 +103,17 @@ func TestDashboard_HandleGetRTKFilters(t *testing.T) {
 			t.Errorf("filter %q missing from the response", id)
 		}
 	}
-	// The ping filter is the one this PR adds; pin it by id so its presence in
-	// the operator-facing catalog is asserted, not just the count.
-	found := false
+	// The ping filter is pinned by id so its presence in the operator-facing
+	// catalog is asserted, not just the count. The build filters and the
+	// ts-test filters ride the same dispatch, so pin one of each too.
+	found := map[string]bool{}
 	for _, f := range res.Filters {
-		if f.ID == "ping" {
-			found = true
-			break
-		}
+		found[f.ID] = true
 	}
-	if !found {
-		t.Errorf("ping filter missing from the RTK filter catalog")
+	for _, id := range []string{"ping", "build-go", "build-cpp", "build-ninja", "test-coverage", "kubectl-logs", "hexdump", "devserver-requests", "npm-ls"} {
+		if !found[id] {
+			t.Errorf("%s filter missing from the RTK filter catalog", id)
+		}
 	}
 }
 

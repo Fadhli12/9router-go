@@ -28,6 +28,8 @@ export interface ProviderConnection {
   data: string // JSON string
   createdAt: string
   updatedAt: string
+  /** The connection's own default model (data JSON `defaultModel`). */
+  defaultModel?: string
   /** Masked hint of the stored credential; the raw secret is never listed. */
   apiKeyMasked?: string
   testStatus?: string | null
@@ -135,6 +137,13 @@ export interface ModelInventoryProvider {
   models: ModelInventoryEntry[]
 }
 
+/** Pre-flight verdict from GET /api/models/route-check. */
+export interface ModelRouteCheck {
+  routable: boolean
+  provider?: string
+  reason?: 'no_active_connection' | 'unresolved' | string
+}
+
 /**
  * A model the gateway has confirmed is gone upstream.
  *
@@ -168,6 +177,11 @@ export interface APIKey {
    */
   key: string
   name: string | null
+  /**
+   * Operator-facing free-text note on the key (#2626). Empty or null when
+   * unset; the server trims it and stores a blank one as cleared.
+   */
+  note?: string | null
   machineId: string | null
   isActive: number
   createdAt: string
@@ -223,6 +237,12 @@ export interface APIKeyPolicy {
   metadata?: string
   /** Renames the key. An empty string clears the stored name. */
   name?: string
+  /**
+   * Operator-facing free-text note. Always sent as a string — empty clears
+   * the stored note, because the server reads a missing field as "leave it
+   * alone" and null would leave the note in place.
+   */
+  note?: string
   /** Plan template to inherit. An empty string detaches the key. */
   planId?: string
 /**
@@ -315,6 +335,80 @@ export interface GuardrailPolicy {
   updatedAt: string
 }
 
+export interface LoginLockout {
+  ip: string
+  fails: number
+  lockLevel: number
+  lockUntil: string
+  lastFailAt: string
+}
+
+/** One ranked client IP on the spam ranking (issue #2661). */
+export interface SpamIPRow {
+  rank: number
+  ip: string
+  country: string
+  flag: string
+  requests: number
+  errors: number
+  rate429: number
+  uniqueKeys: number
+  keys: string[]
+  firstSeen: string
+  lastSeen: string
+}
+
+/** One ranked masked client key on the spam ranking. */
+export interface SpamKeyRow {
+  rank: number
+  apiKeyMasked: string
+  requests: number
+  errors: number
+  rate429: number
+  uniqueIps: number
+  firstSeen: string
+  lastSeen: string
+}
+
+export interface SpamTotals {
+  requests: number
+  errors: number
+  rate429: number
+  uniqueIps: number
+  uniqueKeys: number
+}
+
+/** One per-request row of the spam capture's recent log. Masked keys only. */
+export interface SpamRecentRow {
+  timestamp: string
+  clientIp: string
+  country: string
+  flag: string
+  apiKeyMasked: string
+  status: string
+  statusCode: number
+}
+
+export interface BlockedIPEntry {
+  ip: string
+  country: string
+  blockedAt: string
+  reason: string
+  blockedBy: string
+}
+
+export type SpamPeriod = '24h' | '7d' | '30d' | 'all'
+
+export interface SpamRankingResponse {
+  period: SpamPeriod
+  byIp: SpamIPRow[]
+  byKey: SpamKeyRow[]
+  totals: SpamTotals
+  recent: SpamRecentRow[]
+  blocked: BlockedIPEntry[]
+}
+
+
 export interface GuardrailLog {
   id: string
   tenantId: string
@@ -328,6 +422,12 @@ export interface GuardrailLog {
   reason?: string
   findings?: string
   createdAt: string
+}
+
+/** Read-only trigger statistics: one total per detector over the window. */
+export interface GuardrailStats {
+  days: number
+  totals: Record<string, number>
 }
 
 export interface VaultStatus {
@@ -654,3 +754,71 @@ export interface HermesResetResponse {
 }
 
 export type * from './types_cli'
+
+// Chaos Mode (OmniRoute parity): fan one task out to the selected providers
+// and compare the answers.
+export interface ChaosProviderOverride {
+  providerId: string
+  modelId?: string
+  enabled?: boolean
+}
+
+export interface ChaosConfig {
+  enabled: boolean
+  defaultMode: 'parallel' | 'collaborative'
+  providerOverrides: ChaosProviderOverride[]
+  systemPrompt?: string
+  timeoutMs: number
+  maxTokens: number
+}
+
+export interface ChaosRunInput {
+  task: string
+  providers?: string[]
+  mode?: 'parallel' | 'collaborative'
+  systemPrompt?: string
+  maxTokens?: number
+}
+
+export interface ChaosModelResult {
+  providerId: string
+  providerName: string
+  modelId: string
+  status: 'success' | 'error' | 'skipped'
+  content: string | null
+  error?: string
+  durationMs: number
+}
+
+export interface ChaosRunResult {
+  task: string
+  mode: 'parallel' | 'collaborative'
+  startedAt: string
+  totalProviders: number
+  totalResults: number
+  models: ChaosModelResult[]
+  summary?: string
+}
+
+// Trust inbox (issue #2664): one durable operator-visible event the bell reads.
+export interface TrustEvent {
+  id: number
+  kind: string
+  level: string
+  subject: string | null
+  title: string
+  detail: string | null
+  createdAt: string
+  read: boolean
+}
+
+export interface NotificationsList {
+  events: TrustEvent[]
+  unread: number
+}
+
+export interface NotificationActionResult {
+  ok: boolean
+  cleared?: number
+  id?: number
+}

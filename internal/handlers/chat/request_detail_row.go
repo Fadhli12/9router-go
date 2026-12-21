@@ -45,6 +45,10 @@ type requestDetailRow struct {
 	Response    requestDetailResponse `json:"response"`
 	Anomalies   any                   `json:"anomalies,omitempty"`
 	Attempts    any                   `json:"attempts,omitempty"`
+	// Decision carries the request's recorded routing factors (issue #2709).
+	// Recorded once at dispatch/log time; the explain endpoint replays them
+	// verbatim and must never recompute them.
+	Decision any `json:"routeDecision,omitempty"`
 }
 
 // requestDetailLatency is the row's latency object: two keys, always present.
@@ -109,6 +113,9 @@ type requestDetailResponse struct {
 // makes the splice decline, which costs the walk and never a leak: the walk
 // masks a real credential either way.
 func redactStoredDetailBytes(row []byte) ([]byte, bool) {
+	if redacted, changed := redactStoredPIIRow(row); changed {
+		return redacted, true
+	}
 	if !guardrails.HasSecretShape(stripJSONMember(row, "apiKey")) {
 		return row, false
 	}

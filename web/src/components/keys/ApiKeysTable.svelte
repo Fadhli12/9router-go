@@ -10,8 +10,10 @@
   the verbs used constantly and hiding them behind a menu made the common path
   slower. The menu holds the verbs that are occasional or destructive.
 
-  A key's policy modal now also renames the key, so editing a key is one dialog
-  rather than a rename field in the table plus a separate policy dialog.
+  A key's policy modal renames the key; the note the operator leaves on it is
+  edited from its own dialog (#2626) so the free-text does not share a screen
+  with the rate limits. Both save through the same partial PUT, and the list
+  shows the note under the key it belongs to.
 -->
 <script lang="ts">
   import { onDestroy } from 'svelte'
@@ -20,15 +22,21 @@
   import { notifications } from '../../lib/notifications'
   import { copyToClipboard } from '../../lib/clipboard'
   import Card from '../../lib/ui/Card.svelte'
+  import Modal from '../../lib/ui/Modal.svelte'
+  import Button from '../../lib/ui/Button.svelte'
   import Menu from '../../lib/ui/Menu.svelte'
   import MenuItem from '../../lib/ui/MenuItem.svelte'
   import ApiKeyPolicyModal from './ApiKeyPolicyModal.svelte'
   import {
+    API_KEY_NAME_MAX,
+    API_KEY_NOTE_MAX,
     compactTokens,
     dateValue,
     isActive,
     isRevealable,
+    keyEditPayload,
     keyLabel,
+    keyNote,
     maskSecret,
     policyBadges,
     secretOf,
@@ -38,6 +46,8 @@
     isBatchBusy,
     runBatch,
     toggleOne,
+    visibleSelection,
+    type KeyOutcome,
   } from './tableActions'
 
   interface Props {
@@ -55,6 +65,12 @@
   let expandedIds = $state<Set<string>>(new Set())
   let copiedId = $state<string | null>(null)
   let policyKey = $state<APIKey | null>(null)
+  // The name/note edit dialog (#2626). The policy modal edits the governance
+  // fields; this one edits the two labels the list itself renders, through the
+  // same PUT /api/keys/{id} path — there is no second route to keep in sync.
+  let editKey = $state<APIKey | null>(null)
+  let editName = $state('')
+  let editNote = $state('')
   let busyId = $state<string | null>(null)
   let selectedIds = $state<string[]>([])
   let batchBusy = $state(false)
@@ -159,6 +175,11 @@
     }
     return list
   })
+  // The batch bar acts only on rows still on screen (#2938): a selection made
+  // before a filter change keeps its hidden ids, and acting on those would hit
+  // keys the operator cannot see. `selectedIds` itself is left untouched, so
+  // clearing the filter restores the selection it had.
+  const batchSelection = $derived(visibleSelection(visibleKeys.map((k) => k.id), selectedIds))
   // Whether any control is narrowing or reordering the list, so the empty state
   // can say "no match" instead of "you have no keys" — the two need different
   // actions.
@@ -340,36 +361,76 @@
     })
   }
 
+  function handleEditKey(k: APIKey) {
+    editKey = k
+    editName = k.name ?? ''
+    editNote = k.note ?? ''
+  }
 
-  // Batch runs issue one request per key: there is no bulk endpoint, and a
-  // single rejected key must not roll back the keys that already succeeded.
+  // Saves the key's display metadata through the policy PUT. The partial body
+  // leaves every governance column alone; the list is stale until the parent
+  // re-reads it, so the dialog closes and a refresh follows. A refused save
+  // keeps the dialog open with the server's message, so nothing the operator
+  // typed is lost to a 400.
+  async function handleSaveKeyEdit() {
+    if (!editKey || editName.trim() === '') return
+    const target = editKey
+    try {
+      await api.updateApiKeyPolicy(target.id, keyEditPayload(editName, editNote))
+      editKey = null
+      onRefresh?.()
+    } catch (err) {
+      notifications.error(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+
+  // Toggle batch actions stay one request per key — they have no bulk endpoint.
+  // Delete rides the single bulk call (#2659), whose per-key failures surface
+  // in the same tally, and a single rejected key still cannot roll back the
+  // keys that already succeeded.
+  function idLabel(id: string): string {
+    const row = apiKeys.find((k) => k.id === id)
+    return row ? keyLabel(row) : id
+  }
+
+  function finishBatch(verb: string, outcome: KeyOutcome) {
+    selectedIds = outcome.failed > 0 ? outcome.failedIds : []
+    const summary = batchSummary(verb, outcome)
+    if (outcome.failed > 0) notifications.error(summary)
+    else notifications.success(summary)
+    onRefresh?.()
+  }
+
   async function runBatchAction(verb: string, action: (id: string) => Promise<unknown>) {
     if (batchBusy) return
     batchBusy = true
     try {
-      // runBatch works in ids, so the failure list is re-read as labels here
-      // rather than handing the table's id-keyed helper a mismatched signature.
-      const outcome = await runBatch(selectedIds, action, (id) => {
-        const row = apiKeys.find((k) => k.id === id)
-        return row ? keyLabel(row) : id
-      })
-      selectedIds = outcome.failed > 0 ? outcome.failedIds : []
-      const summary = batchSummary(verb, outcome)
-      if (outcome.failed > 0) notifications.error(summary)
-      else notifications.success(summary)
-      onRefresh?.()
+      finishBatch(verb, await runBatch(batchSelection, action, idLabel))
     } finally {
       batchBusy = false
     }
   }
 
-  function batchDelete() {
-    const names = selectedIds
+  async function batchDelete() {
+    const names = batchSelection
       .map((id) => apiKeys.find((k) => k.id === id))
       .filter((k): k is APIKey => Boolean(k))
       .map(keyLabel)
     if (!confirm(`Delete ${names.length} key(s)? ${names.join(', ')}. This cannot be undone.`)) return
-    return runBatchAction('deleted', (id) => api.deleteApiKey(id))
+    if (batchBusy) return
+    batchBusy = true
+    try {
+      const { deleted, failed } = await api.bulkDeleteApiKeys([...batchSelection])
+      finishBatch('deleted', {
+        ok: deleted.length,
+        failed: failed.length,
+        failedIds: failed.map((f) => f.id),
+        failedLabels: failed.map((f) => idLabel(f.id)),
+      })
+    } finally {
+      batchBusy = false
+    }
   }
 
  </script>
@@ -590,13 +651,13 @@
          acts on: selecting rows is the last thing an operator does before
          reaching for Enable, Pause or Delete, so the actions belong within a
          thumb of the selection rather than a screen away above the filters. -->
-    {#if selectedIds.length > 0}
+    {#if batchSelection.length > 0}
       <div class="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-surface-2 px-3 py-2">
-        <span class="text-xs text-text-main">{selectedIds.length} selected</span>
+        <span class="text-xs text-text-main">{batchSelection.length} selected</span>
         <div class="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
-            disabled={isBatchBusy(batchBusy, selectedIds)}
+            disabled={isBatchBusy(batchBusy, batchSelection)}
             onclick={() => runBatchAction('enabled', (id) => api.setApiKeyActive(id, true))}
             class="flex items-center gap-1 rounded-lg border border-emerald-500/30 px-2.5 py-2 sm:py-1 text-[11px] text-emerald-600 transition-colors hover:bg-emerald-500/10 disabled:opacity-50 dark:text-emerald-400"
           >
@@ -605,7 +666,7 @@
           </button>
           <button
             type="button"
-            disabled={isBatchBusy(batchBusy, selectedIds)}
+            disabled={isBatchBusy(batchBusy, batchSelection)}
             onclick={() => runBatchAction('paused', (id) => api.setApiKeyActive(id, false))}
             class="flex items-center gap-1 rounded-lg border border-amber-500/30 px-2.5 py-2 sm:py-1 text-[11px] text-amber-600 transition-colors hover:bg-amber-500/10 disabled:opacity-50 dark:text-amber-400"
           >
@@ -614,7 +675,7 @@
           </button>
           <button
             type="button"
-            disabled={isBatchBusy(batchBusy, selectedIds)}
+            disabled={isBatchBusy(batchBusy, batchSelection)}
             onclick={batchDelete}
             class="flex items-center gap-1 rounded-lg border border-red-500/30 px-2.5 py-2 sm:py-1 text-[11px] text-red-500 transition-colors hover:bg-red-500/10 disabled:opacity-50"
           >
@@ -640,7 +701,8 @@
         {fullWidth}
         minWidth="13rem"
       >
-        <MenuItem label="Edit key &amp; policy" icon="tune" onSelect={() => (policyKey = k)} />
+        <MenuItem label="Edit name & note" icon="edit" onSelect={() => handleEditKey(k)} />
+        <MenuItem label="Edit key & policy" icon="tune" onSelect={() => (policyKey = k)} />
         <MenuItem
           label="Regenerate secret"
           icon="autorenew"
@@ -875,8 +937,18 @@
               onchange={() => (selectedIds = toggleOne(selectedIds, k.id))}
               class="size-3.5 shrink-0 rounded border-border/60 accent-[var(--primary)] cursor-pointer"
             />
-            <span class="min-w-0 flex-1 text-sm font-semibold text-text-main truncate">
-              {k.name || 'Client Token'}
+            <span class="min-w-0 flex-1 flex flex-col">
+              <span class="text-sm font-semibold text-text-main truncate">
+                {k.name || 'Client Token'}
+              </span>
+              <!-- The note lives under the name it annotates, on both layouts.
+                   A whitespace-only note renders nothing rather than a blank
+                   line, and the full text is the cell's tooltip. -->
+              {#if keyNote(k)}
+                <span class="max-w-[180px] truncate text-[11px] text-text-muted" title={keyNote(k)}>
+                  {keyNote(k)}
+                </span>
+              {/if}
             </span>
             <!-- KeiRouter's StatusPill: a bare dot plus a label, not a filled
                  badge. A paused key reads at a glance without spending a
@@ -944,11 +1016,11 @@
             <th class="w-8 py-2.5 pl-3">
               <input
                 type="checkbox"
-                checked={selectedIds.length > 0 && selectedIds.length === visibleKeys.length}
+                checked={batchSelection.length > 0 && batchSelection.length === visibleKeys.length}
                 aria-label="Select all keys"
                 onchange={() => {
                   selectedIds =
-                    selectedIds.length === visibleKeys.length ? [] : visibleKeys.map((k) => k.id)
+                    batchSelection.length === visibleKeys.length ? [] : visibleKeys.map((k) => k.id)
                 }}
                 class="size-3.5 rounded border-border/60 accent-[var(--primary)] cursor-pointer"
               />
@@ -980,6 +1052,13 @@
                   </p>
                   {@render statusCell(k)}
                 </div>
+                <!-- The note under the key it annotates. The full text is the
+                     cell's tooltip; a whitespace-only note renders nothing. -->
+                {#if keyNote(k)}
+                  <p class="mt-1 max-w-[220px] truncate text-[11px] text-text-muted" title={keyNote(k)}>
+                    {keyNote(k)}
+                  </p>
+                {/if}
               </td>
               <td class="py-3 px-3">
                 {@render secretCell(k, tokenChipWidth)}
@@ -1015,4 +1094,43 @@
       onRefresh?.()
     }}
   />
+{/if}
+
+{#if editKey}
+  <!-- Edit API Key (#2626): the name and the free-text note the list renders.
+       The governance columns stay in the policy modal, and this saves through
+       the same partial PUT — an omitted field would be left stored, so the
+       note is always sent, empty string included. -->
+  <Modal isOpen={!!editKey} title="Edit API Key" onClose={() => (editKey = null)}>
+    <div class="flex flex-col gap-4">
+      <div class="flex flex-col gap-1.5">
+        <label class="text-sm font-medium text-text-main" for="key-name">Key Name</label>
+        <input
+          id="key-name"
+          bind:value={editName}
+          placeholder="Production Key"
+          maxlength={API_KEY_NAME_MAX}
+          class="w-full py-2.5 px-3 text-sm text-text-main bg-surface-2 rounded-[10px] border border-transparent placeholder:text-text-muted/70 focus:outline-none focus:ring-2 focus:ring-brand-500/30 focus:border-brand-500/40 transition-all duration-150 ease-out"
+        />
+      </div>
+      <div class="flex flex-col gap-1.5">
+        <label class="text-sm font-medium text-text-main" for="key-note">Note</label>
+        <textarea
+          id="key-note"
+          bind:value={editNote}
+          rows="3"
+          maxlength={API_KEY_NOTE_MAX}
+          placeholder="What is this key used for?"
+          class="w-full bg-surface-2 border border-border rounded-lg px-3 py-2 text-sm text-text-main placeholder:text-text-muted/70 focus:outline-none focus:border-brand-500/40 resize-y"
+        ></textarea>
+        <p class="text-xs text-text-muted">{editNote.length}/{API_KEY_NOTE_MAX}</p>
+      </div>
+      <div class="flex gap-2">
+        <Button variant="primary" fullWidth disabled={editName.trim() === ''} onclick={handleSaveKeyEdit}>
+          Save
+        </Button>
+        <Button variant="ghost" fullWidth onclick={() => (editKey = null)}>Cancel</Button>
+      </div>
+    </div>
+  </Modal>
 {/if}

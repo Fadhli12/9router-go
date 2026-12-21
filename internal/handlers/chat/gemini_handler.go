@@ -16,6 +16,7 @@ import (
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy"
+	"9router/proxy/internal/proxy/oauth"
 	"9router/proxy/internal/translator"
 )
 
@@ -147,12 +148,13 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 		defer release()
 	}
 
-	resp, err := proxy.ForwardGemini(ctx, httpClient, cfg, apiKey, string(body), isStream, projectID, modelName, func() string {
+	apiKeyID := func() string {
 		if key := requestKeyFromContext(ctx); key != nil {
 			return key.ID
 		}
 		return ""
-	}())
+	}()
+	resp, err := proxy.ForwardGemini(ctx, httpClient, cfg, apiKey, string(body), isStream, projectID, modelName, apiKeyID)
 	// The one number that separates "the model was thinking" from "the
 	// gateway was slow": everything this handler does before dialing is
 	// milliseconds, so a large value here is the upstream's first-token
@@ -228,6 +230,15 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 			}
 			return h.handleGeminiNonStreamAsSSE(ctx, w, bytes.NewReader(unwrapped), translateResponse, metrics)
 		}
+		// Long-decode continuation hops run on the streaming path too: a
+		// Hydrogen answer that still holds budget ends the hop with
+		// finishReason CONTINUATION and a continuationToken, and the turn is
+		// complete only once the remaining hops are joined into it. Without
+		// this the client sees hop 1's parts and a stop.
+		upstream := resp.Body
+		if projectID != "" && wantsLongDecodeStream(modelName, body) {
+			upstream = newLongDecodeStream(ctx, httpClient, cfg, apiKey, apiKeyID, string(body), modelName, projectID, resp)
+		}
 		// First-event watchdog (OMP GOOGLE_GEMINI_CLI_STREAM_LIMITS): Flash
 		// gets a 60s budget, everything else 5m — headers without an SSE
 		// event fail over fast instead of holding the client until stall.
@@ -235,7 +246,7 @@ func (h *ChatHandler) forwardGeminiNativeRequest(
 		if strings.Contains(modelName, "flash") {
 			firstEventTimeout = proxy.FlashFirstEventTimeout
 		}
-		stallReader := proxy.NewStallReaderWithFirstEvent(ctx, resp.Body, cfg.ResolveStallTimeout(proxy.ResolveDefaultStallTimeout()), firstEventTimeout, provider)
+		stallReader := proxy.NewStallReaderWithFirstEvent(ctx, upstream, cfg.ResolveStallTimeout(proxy.ResolveDefaultStallTimeout()), firstEventTimeout, provider)
 		defer func() { _ = stallReader.Close() }()
 		return h.handleGeminiStream(ctx, w, stallReader, translateResponse, metrics, start)
 	}
@@ -248,6 +259,10 @@ func (h *ChatHandler) StoreAntigravityProjectID(connectionID, pid string) {
 	h.storeAntigravityProjectID(connectionID, pid)
 }
 
+// storeProjectIDAfterGet, when non-nil, runs between the row read and the
+// merge write; tests hold the read-modify-write window open with it.
+var storeProjectIDAfterGet func()
+
 func (h *ChatHandler) storeAntigravityProjectID(connectionID, pid string) {
 	if connectionID == "" || pid == "" || h.Repo == nil {
 		return
@@ -257,21 +272,30 @@ func (h *ChatHandler) storeAntigravityProjectID(connectionID, pid string) {
 			return
 		}
 		ctx := context.Background()
-		existing, _ := h.Repo.GetProviderConnectionByID(connectionID)
-		if existing == nil {
-			return
-		}
-		dataMap := map[string]any{}
-		if jerr := json.Unmarshal([]byte(existing.Data), &dataMap); jerr != nil {
-			dataMap = map[string]any{}
-		}
-		dataMap["projectId"] = pid
-		raw, _ := json.Marshal(dataMap)
-		name := ""
-		if existing.Name != nil {
-			name = *existing.Name
-		}
-		_ = h.Repo.ReplaceProviderConnectionPayload(ctx, connectionID, name, string(raw))
+		// Merge under the per-connection refresh lock: this replaces the whole
+		// Data blob, so a refresh landing between the read and the write would
+		// be reverted to the pre-rotation token.
+		_ = oauth.WithRefreshLock(connectionID, func() error {
+			existing, _ := h.Repo.GetProviderConnectionByID(connectionID)
+			if storeProjectIDAfterGet != nil {
+				storeProjectIDAfterGet()
+			}
+			if existing == nil {
+				return nil
+			}
+			dataMap := map[string]any{}
+			if jerr := json.Unmarshal([]byte(existing.Data), &dataMap); jerr != nil {
+				dataMap = map[string]any{}
+			}
+			dataMap["projectId"] = pid
+			raw, _ := json.Marshal(dataMap)
+			name := ""
+			if existing.Name != nil {
+				name = *existing.Name
+			}
+			_ = h.Repo.ReplaceProviderConnectionPayload(ctx, connectionID, name, string(raw))
+			return nil
+		})
 	}()
 }
 

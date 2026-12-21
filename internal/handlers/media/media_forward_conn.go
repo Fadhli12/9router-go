@@ -328,7 +328,7 @@ func (h *MediaHandler) tryMediaForwardConn(
 		}
 	}
 	start := time.Now()
-	resp, err := doDirectOrClient(r.Context(), client, req)
+	resp, err := doDirectOrClient(r.Context(), client, req, shouldRetryDirect(connData))
 	if err != nil {
 		log.Error("media", "upstream request failed", "endpoint", endpoint, "provider", modelInfo.Provider, "model", modelInfo.Model, "conn", connIDStr, "error", err)
 		return &mediaForwardAttemptErr{
@@ -357,7 +357,7 @@ func (h *MediaHandler) tryMediaForwardConn(
 		}
 		if shouldRotate && conn != nil && h.Repo != nil && !handlerutil.IsProbeContext(r.Context()) {
 			cooldownSec := max(classification.CooldownMs/1000, 1)
-			_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, modelInfo.Model, cooldownSec, classification.NewBackoffLevel)
+			_ = h.Repo.LockConnectionModel(r.Context(), conn.ID, mediaFailureLockModel(endpoint, modelInfo.Provider, modelInfo.Model), cooldownSec, classification.NewBackoffLevel)
 		}
 		return &mediaForwardAttemptErr{
 			status:    resp.StatusCode,
@@ -375,7 +375,7 @@ func (h *MediaHandler) tryMediaForwardConn(
 		if h.Repo != nil {
 			_ = h.Repo.UpdateConnectionLastUsed(conn.ID)
 			if !handlerutil.IsProbeContext(r.Context()) {
-				_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, modelInfo.Model)
+				_ = h.Repo.UnlockConnectionModel(r.Context(), conn.ID, mediaFailureLockModel(endpoint, modelInfo.Provider, modelInfo.Model))
 			}
 		}
 		latencyMs := time.Since(start).Milliseconds()

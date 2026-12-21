@@ -127,6 +127,16 @@ func (h *DashboardHandler) HandleGetApiKeys(w http.ResponseWriter, r *http.Reque
 			// policy modal uses it to decide the spend read is worth paying,
 			// and the read endpoint then reports the plan-resolved ceiling.
 			"planId": stringOrEmpty(k.PlanID),
+			// The per-session caps (#2721) travel with the row for the same
+			// reason the period budget does: a capped session has to be
+			// distinguishable from an uncapped one at a glance.
+			"maxBudgetPerSession": k.MaxBudgetPerSession,
+			"maxIterations":       k.MaxIterations,
+			"requireSessionID":    k.RequireSessionID,
+			// The temporary top-up (#2723) travels with the row so the operator
+			// can see the raise in force and when it expires, and clear it.
+			"tempBudgetIncreaseMicros": k.TempBudgetIncreaseMicros,
+			"tempBudgetExpiry":         k.TempBudgetExpiry,
 			// The context ceiling of one request. 0 means the model's own
 			// window applies.
 			"contextLimit": intOrZero(k.ContextLimit),
@@ -258,6 +268,13 @@ func (h *DashboardHandler) HandleCreateApiKey(w http.ResponseWriter, r *http.Req
 		// use, in tokens. A separate axis from the quota, which bounds what
 		// the key may spend over its whole life.
 		ContextLimit *int `json:"contextLimit"`
+		// F-2 per-period budget at creation (issue #2724). Pointers so an
+		// omitted field falls to the configured default budget; an explicit
+		// 0 / "" is a deliberate "no budget", which the default must not
+		// override. Validated by the same rules the policy editor enforces
+		// (validateCreateKeyBudget in apikeys_policy.go).
+		LimitMicros  *int64  `json:"limitMicros"`
+		BudgetPeriod *string `json:"budgetPeriod"`
 	}
 	if len(body) > 0 {
 		if err := json.Unmarshal(body, &req); err != nil {
@@ -287,6 +304,10 @@ func (h *DashboardHandler) HandleCreateApiKey(w http.ResponseWriter, r *http.Req
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "contextLimit: "+err.Error())
 		return
 	}
+	if err := validateCreateKeyBudget(req.LimitMicros, req.BudgetPeriod); err != nil {
+		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	if req.ID == "" {
 		req.ID = uuid.New().String()
@@ -308,6 +329,8 @@ func (h *DashboardHandler) HandleCreateApiKey(w http.ResponseWriter, r *http.Req
 		AllowedProviders: strings.TrimSpace(req.AllowedProviders),
 		TokenQuota:       quota,
 		ContextLimit:     contextLimit,
+		LimitMicros:      req.LimitMicros,
+		BudgetPeriod:     req.BudgetPeriod,
 	}
 	if err := h.Repo.CreateApiKeyWithLimits(r.Context(), params); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())

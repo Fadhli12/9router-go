@@ -18,6 +18,8 @@ import (
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlers/sso"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/pricing"
+	"9router/proxy/internal/resilience"
 	"9router/proxy/internal/thinking"
 )
 
@@ -48,7 +50,7 @@ func writePlainError(w http.ResponseWriter, status int, message string) {
 
 // secretSettingKeys are stripped from responses so credentials never leave the
 // server (Next strips password + oidcClientSecret from GET /api/settings).
-var secretSettingKeys = []string{"password", "oidcClientSecret"}
+var secretSettingKeys = []string{"password", "oidcClientSecret", "webhookSecret"}
 
 // HandleGetSettings handles GET /api/settings.
 // Reads raw settings data map minus secret keys, mirroring the Next dashboard.
@@ -146,6 +148,11 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 	}
 	normalizeProviderThinking(updates)
 
+	if err := validateHookSettings(updates); err != nil {
+		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	if err := validateNumericSettings(updates); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -242,6 +249,16 @@ func (h *DashboardHandler) HandleUpdateSettings(w http.ResponseWriter, r *http.R
 		if s, err := h.Repo.GetSettings(); err == nil && s != nil {
 			h.TokenSaver.UpdateFromSettings(s)
 		}
+	}
+	// The stream-recovery switches ride the same settings row (issue #2713):
+	// applied live so the next request honours the toggle without a restart.
+	if s, err := h.Repo.GetSettings(); err == nil && s != nil {
+		resilience.UpdateStreamRecoverySettings(s.StreamRecoveryEnabled, s.StreamLengthContinuationEnabled)
+	}
+	// The operator price overlay rides the settings row, so a pricing write
+	// replaces the layer cost accounting and /v1/models resolve against.
+	if s, err := h.Repo.GetSettings(); err == nil && s != nil {
+		pricing.SetUserPricingOverrides(s.UserModelPricing)
 	}
 
 	updated, err := h.Repo.GetSettingsRaw()
@@ -362,6 +379,44 @@ func validateProviderThinking(v any) error {
 	return nil
 }
 
+// validateHookSettings refuses an operator hook list the runner cannot
+// honour (issue #2715). A hook without a URL could only ever fail its dial,
+// and a timeout stored as a string would silently read as the default while
+// the settings page showed what was typed — so both are refused here, before
+// anything is stored.
+func validateHookSettings(updates map[string]any) error {
+	for _, key := range []string{"preCallHooks", "postCallHooks"} {
+		v, ok := updates[key]
+		if !ok || v == nil {
+			continue
+		}
+		items, ok := v.([]any)
+		if !ok {
+			return fmt.Errorf("setting %s must be an array", key)
+		}
+		for i, item := range items {
+			entry, ok := item.(map[string]any)
+			if !ok {
+				return fmt.Errorf("%s[%d] must be an object", key, i)
+			}
+			if url, _ := entry["url"].(string); strings.TrimSpace(url) == "" {
+				return fmt.Errorf("%s[%d].url is required", key, i)
+			}
+			switch entry["timeoutMs"].(type) {
+			case nil, float64:
+			default:
+				return fmt.Errorf("%s[%d].timeoutMs must be a number", key, i)
+			}
+			switch entry["blocking"].(type) {
+			case nil, bool:
+			default:
+				return fmt.Errorf("%s[%d].blocking must be a boolean", key, i)
+			}
+		}
+	}
+	return nil
+}
+
 // numericSettingKeys are the settings the dashboard writes as numbers.
 //
 // A value of another type is refused at the boundary: the reader coerces
@@ -372,6 +427,7 @@ var numericSettingKeys = []string{
 	"defaultRpm", "defaultTpm", "defaultConcurrency", "rateWindowSeconds",
 	"perIpRpm", "perIpRph", "perIpRpd", "perIpConcurrency",
 	"retentionDays", "maxRequestRecords", "usageHistoryRetentionDays",
+	"traceTailSampleRate", "traceTailSlowMs",
 	"rtkMaxLines", "rtkMaxChars", "headroomTimeoutMs",
 	"semanticCacheTTL", "semanticCacheMaxEntries",
 	"stickyRoundRobinLimit", "comboStickyRoundRobinLimit",

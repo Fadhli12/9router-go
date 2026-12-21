@@ -17,12 +17,17 @@ import (
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/kiroidentity"
+	"9router/proxy/internal/resilience"
 )
 
 // ---- Kiro (AWS CodeWhisperer ListAvailableModels) ----
 
 // kiroFingerprintHeaders mirrors upstream buildKiroFingerprintHeaders: the
-// upstream rejects requests whose User-Agent does not look like Kiro IDE.
+// upstream rejects requests whose User-Agent does not look like Kiro IDE, and
+// its client-version gate answers "This version of Kiro is no longer
+// supported" to a stale identity, so the pair comes from the shared
+// kiroidentity builder the refresh path already uses (upstream
+// decolua/9router@ada236da).
 func kiroFingerprintHeaders(seed, accessToken string) map[string]string {
 	userAgent, amzUserAgent := kiroidentity.Headers(seed, "runtime")
 	return map[string]string{
@@ -60,6 +65,10 @@ type kiroRawModel struct {
 }
 
 func (h *ChatHandler) fetchKiroLiveCatalog(ctx context.Context, conn *models.ProviderConnection, connData *shared.ConnectionData, accessToken string) []LiveModel {
+	if resilience.IsProviderSuspended("kiro") {
+		consumeAuthFailure(conn.ID)
+		return nil
+	}
 	profileArn, _ := connData.ProviderSpecificData["profileArn"].(string)
 	authMethod, _ := connData.ProviderSpecificData["authMethod"].(string)
 	seed := kiroidentity.Seed(connData.ProviderSpecificData, liveCatalogRefreshToken(conn), accessToken)
@@ -106,6 +115,7 @@ func (h *ChatHandler) fetchKiroLiveCatalog(ctx context.Context, conn *models.Pro
 			})
 			return nil
 		}
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		log.Warn("models", "kiro catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}
@@ -213,6 +223,7 @@ func (h *ChatHandler) fetchGrokCLILiveCatalog(ctx context.Context, conn *models.
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
+		noteAuthFailure(conn.ID, resp.StatusCode)
 		log.Warn("models", "grok-cli catalog rejected", "conn", conn.ID, "status", resp.StatusCode)
 		return nil
 	}

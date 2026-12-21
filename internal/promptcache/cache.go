@@ -147,15 +147,16 @@ func (c *Cache) maxEntryBytesLocked() int64 {
 // participate change: entries live in memory under a TTL, so a bump invalidates
 // old keys by construction instead of replaying an answer keyed under the
 // previous rules.
-const hashVersion = "promptcache/v3"
+const hashVersion = "promptcache/v4"
 
-// Section tags keep the model, the body members and the provider-routing steer
-// in separate domains. Without them, a body member named "steer" and the
+// Section tags keep the model, body members, provider-routing steer and cache
+// namespace in separate domains. Without them, a body member named "steer" and the
 // external steer argument could serialize to the same bytes.
 const (
-	hashModelSection = "model"
-	hashBodySection  = "body"
-	hashSteerSection = "steer"
+	hashModelSection     = "model"
+	hashBodySection      = "body"
+	hashSteerSection     = "steer"
+	hashNamespaceSection = "namespace"
 )
 
 // nonSemanticBodyFields are top-level request members that cannot change the
@@ -251,7 +252,7 @@ func topLevelFields(body []byte) (map[string]jsontext.Value, bool) {
 // separator-joined stream was ambiguous: a body member named "steer" with
 // value S serialized exactly like the external steer argument S, so
 // {"steer":S} with no steer collided with a steer-less body plus steer S.
-func HashRequest(model string, body, steer []byte) (string, bool) {
+func HashRequest(model string, body, steer []byte, namespace string) (string, bool) {
 	fields, ok := topLevelFields(body)
 	if !ok {
 		return "", false
@@ -312,6 +313,11 @@ func HashRequest(model string, body, steer []byte) (string, bool) {
 	if len(steer) > 0 {
 		writeTag(hashSteerSection)
 		writeLengthPrefixed(steer)
+	}
+	// X-9Router-Cache optionally partitions entries into namespaces (#2825).
+	if namespace != "" {
+		writeTag(hashNamespaceSection)
+		writeLengthPrefixed([]byte(namespace))
 	}
 	return hex.EncodeToString(h.Sum(nil)), true
 }
@@ -398,28 +404,26 @@ func (c *Cache) enforceBudgetLocked() {
 	}
 }
 
-// sweepExpiredLocked drops entries past their TTL, walking from the back (least
-// recently used) and stopping at the first live entry.
+// sweepExpiredLocked drops entries past their TTL by walking the whole list.
 //
-// This is what makes the TTL a real bound rather than a filter on reads: with
-// eviction driven only by capacity, an idle server holds every entry until new
-// traffic pushes it out, so a burst of large responses pins memory for as long
-// as nothing else arrives. The walk is bounded by sweepInterval so it does not
-// run on every write.
+// A tail-first walk that stops at the first live entry strands expired entries
+// that a recent Get moved toward the front: Get refreshes recency but not
+// ExpiresAt, so expiry order and recency order disagree. The full walk keeps
+// the O(n) cost bounded by sweepInterval, so it still never runs per write.
+// Elements are collected first and removed after; list.Remove is safe to call
+// on elements captured during a Front/Next walk.
 func (c *Cache) sweepExpiredLocked(now time.Time) {
 	if now.Sub(c.lastSweep) < sweepInterval {
 		return
 	}
 	c.lastSweep = now
-	for {
-		elem := c.evict.Back()
-		if elem == nil {
-			return
+	var expired []*list.Element
+	for elem := c.evict.Front(); elem != nil; elem = elem.Next() {
+		if entry := elem.Value.(*Entry); !now.Before(entry.ExpiresAt) {
+			expired = append(expired, elem)
 		}
-		entry := elem.Value.(*Entry)
-		if now.Before(entry.ExpiresAt) {
-			return
-		}
+	}
+	for _, elem := range expired {
 		c.evictElement(elem)
 	}
 }

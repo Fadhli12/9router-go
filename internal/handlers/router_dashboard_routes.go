@@ -8,6 +8,7 @@ import (
 	"9router/proxy/internal/handlers/media"
 	"9router/proxy/internal/handlers/oauth"
 	"9router/proxy/internal/handlers/sso"
+	"9router/proxy/internal/healthz"
 	"9router/proxy/internal/observ"
 
 	"github.com/go-chi/chi/v5"
@@ -84,10 +85,24 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Get("/api/usage/stats", HandleUsageStats(repo))
 	r.Get("/usage/stats", HandleUsageStats(repo))
 	r.Get("/api/usage/chart", HandleUsageChart(repo))
+	// The bare /usage/chart alias rides the dashboard gate too (issue #2831):
+	// it was registered only in the engine-key group, so a dashboard session
+	// got 401 from RequireApiKey while every sibling alias answered here.
+	r.Get("/usage/chart", HandleUsageChart(repo))
 	r.Get("/api/usage/dashboard", HandleUsageDashboard(repo))
 	r.Get("/api/usage/request-details", HandleRequestDetails(repo))
 	r.Get("/api/usage/export", HandleUsageExport(repo))
 	r.Get("/api/usage/request-details/{id}", HandleRequestDetail(repo))
+	// Debug Tracing Domain (p50/p95 latency per provider+model). Moved from the
+	// engine-key group (issue #2831): that was its only registration, so a
+	// dashboard session got 401 from RequireApiKey while the surface it
+	// belongs to answers behind this gate.
+	r.Get("/debug/traces", HandleDebugTraces)
+	// Routing decision explain (#2709): why one recorded request routed the
+	// way it did — recorded factors, failover trail, and the chosen target's
+	// live resilience state. Under the dashboard auth gate like the rest of
+	// the usage surface.
+	r.Get("/api/routing/decisions/{requestId}", dashH.HandleRouteDecision)
 	// MiniMax Code daily check-in state and the manual "Check in now" action.
 	// Registered here (the real server's dashboard group, under
 	// RequireDashboardAuth) as well as in dashboard.RegisterRoutes (tests-only):
@@ -107,6 +122,15 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// AutoClaw credits. A static segment registered before the {connectionId}
 	// route for the same reason as api-keys above.
 	r.Get("/api/usage/autoclaw-credits", dashH.HandleGetAutoClawCredits)
+	// Per-run cost rows (#2712): the exact per-call cost rows a client run
+	// tag spent. A static segment registered before the {connectionId} route
+	// for the same reason as api-keys above.
+	r.Get("/api/usage/by-run", dashH.HandleUsageByRun)
+	// Spam ranking (issue #2661): windowed per-IP ranking, the recent
+	// per-request capture log, and the blocklist in one read. Static path,
+	// registered before the parameterized /api/usage/{connectionId} routes
+	// below so chi can never read "spam-ranking" as a connection id.
+	r.Get("/api/spam-ranking", dashH.HandleGetSpamRanking)
 	r.Get("/api/usage/{connectionId}", dashH.HandleGetConnectionUsage)
 
 	r.Get("/api/usage/{connectionId}/reset-credits", dashH.HandleListCodexResetCredits)
@@ -121,6 +145,16 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// Claude reset credits (cedar_ember grants)
 	r.Get("/api/usage/{connectionId}/claude-reset-credits", dashH.HandleListClaudeResetCredits)
 	r.Post("/api/usage/{connectionId}/claude-reset-credits/consume", dashH.HandleConsumeClaudeResetCredit)
+
+	// Chaos Mode (OmniRoute parity, issue #2681): fan one task out to the
+	// selected providers and compare the answers. A dashboard action, so it
+	// rides the RequireDashboardAuth group this function is mounted under —
+	// the engine-key surface would lock the SPA's session cookie out.
+	chaosH := NewChaosHandler(repo, chatH)
+	r.Get("/api/chaos/config", chaosH.HandleGetChaosConfig)
+	r.Put("/api/chaos/config", chaosH.HandlePutChaosConfig)
+	r.Delete("/api/chaos/config", chaosH.HandleDeleteChaosConfig)
+	r.Post("/api/chaos/run", chaosH.HandleChaosRun)
 
 	// Free-pi ad surface. The creative is served to the dashboard, and the
 	// impression is reported only from the client's render event — an
@@ -147,8 +181,53 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/blocked-ips", dashH.HandleBlockIP)
 	r.Delete("/api/blocked-ips", dashH.HandleUnblockIP)
 
+	// Login lockout visibility + per-IP unlock. Registered here and in
+	// dashboard.RegisterRoutes (a tests-only table); a route added there alone
+	// 404s on a production boot. Under the always-protected gate like
+	// /api/blocked-ips (see dashboard_auth.go).
+	r.Get("/api/security/lockouts", dashH.HandleListLoginLockouts)
+	r.Post("/api/security/lockouts", dashH.HandleUnlockLoginLockout)
+
+	// Trust inbox (issue #2664): the durable notification list the dashboard
+	// bell reads. Registered here and in dashboard.RegisterRoutes (a
+	// tests-only table); a route added there alone 404s on a production boot.
+	// Static segment before any parameterised sibling, same rule as the
+	// usage routes above.
+	r.Get("/api/notifications", dashH.HandleGetNotifications)
+	r.Post("/api/notifications", dashH.HandleNotificationActions)
+
 	// Compression Analytics
 	r.Get("/api/analytics/compression", dashH.HandleGetCompressionAnalytics)
+
+	// Background job registry (issue #2708): the registered periodic jobs and
+	// each one's last run. Registered here (the real server's dashboard
+	// group, under RequireDashboardAuth) as well as in dashboard.RegisterRoutes
+	// (a tests-only table); a route added there alone 404s on a production boot.
+	r.Get("/api/jobs", dashH.HandleGetJobs)
+
+	// Model intelligence (issue #2678): sync status/trigger/clear and the
+	// operator override CRUD. Registered here (the real server's dashboard
+	// group, under RequireDashboardAuth) as well as in
+	// dashboard.RegisterRoutes (a tests-only table); a route added there
+	// alone 404s on a production boot.
+	r.Get("/api/intelligence/sync", dashH.HandleGetIntelligenceSync)
+	r.Post("/api/intelligence/sync", dashH.HandlePostIntelligenceSync)
+	r.Delete("/api/intelligence/sync", dashH.HandleDeleteIntelligenceSync)
+	r.Get("/api/intelligence/overrides", dashH.HandleListIntelligenceOverrides)
+	r.Post("/api/intelligence/overrides", dashH.HandleSetIntelligenceOverride)
+	r.Delete("/api/intelligence/overrides", dashH.HandleDeleteIntelligenceOverride)
+
+	// Agent-session usage aggregation (issue #2710): the per-session usage
+	// listing. Registered here (the real server's dashboard group, under
+	// RequireDashboardAuth) as well as in dashboard.RegisterRoutes.
+	r.Get("/api/agent-sessions", dashH.HandleGetAgentSessions)
+
+	// Connection assessment engine (issue #2683): POST runs one
+	// probe/categorize/self-heal sweep over a scope, GET reads the stored
+	// verdicts. Registered here and in dashboard.RegisterRoutes (a tests-only
+	// table); a route added there alone 404s on the real server.
+	r.Post("/api/assess", dashH.HandleAssess)
+	r.Get("/api/assess", dashH.HandleGetAssessments)
 
 	// Per-model circuit breaker (one provider/model pair, distinct from the
 	// provider breaker). Registered here and in dashboard.RegisterRoutes (a
@@ -201,6 +280,9 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Put("/api/jailbreak/github/token", dashH.HandleSaveJailbreakGithubToken)
 
 	r.Get("/api/provider-nodes", dashH.HandleGetProviderNodes)
+	// Local node health, from the background sweep: the monitoring seam the
+	// sweep's cache exists for (the SPA consuming it is a later UI task).
+	r.Get("/api/health/nodes", healthz.HandleNodeHealth)
 	// Provider Nodes (Custom Endpoints) — see dashboard/routes.go for the twin registration.
 	r.Post("/api"+dashboard.AvailabilityRoutePath, dashH.HandleCheckProviderNodeAvailability)
 	r.Post("/api/provider-nodes", dashH.HandleCreateProviderNode)
@@ -229,6 +311,12 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 
 	r.Get("/api/combos", dashH.HandleGetCombos)
 	r.Post("/api/combos", dashH.HandleCreateCombo)
+	// Prompt template library (issue #2706): the templates the chat lane
+	// expands through template://<slug>.
+	r.Get("/api/prompts", dashH.HandleGetPromptTemplates)
+	r.Post("/api/prompts", dashH.HandleSavePromptTemplate)
+	r.Get("/api/prompts/{slug}", dashH.HandleGetPromptTemplateVersions)
+	r.Post("/api/prompts/{slug}/rollback", dashH.HandleRollbackPromptTemplate)
 	// Variants: variant-based prompt injection. Each variant resolves through
 	// a generated single-member combo of the same name (POST /api/variants),
 	// and the combo is kept in sync by every write here and by the generic
@@ -255,6 +343,15 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	// dispatch. Registered here as well as in dashboard.RegisterRoutes, because
 	// that table is mounted by tests only (see the note on models/meta above).
 	r.Post("/api/playground/chat", dashH.HandlePlaygroundChat)
+	// Eval runner: golden-set suites (issue #2682). Each case is one chat turn
+	// through the engine's own dispatch (dashboard/evals.go). Registered here
+	// as well as in dashboard.RegisterRoutes because that table is mounted by
+	// tests only.
+	r.Get("/api/evals", dashH.HandleGetEvals)
+	r.Post("/api/evals/run", dashH.HandleRunEvalSuite)
+	r.Get("/api/evals/suites/{id}", dashH.HandleGetEvalSuite)
+	r.Post("/api/evals/suites", dashH.HandleSaveEvalSuite)
+	r.Delete("/api/evals/suites/{id}", dashH.HandleDeleteEvalSuite)
 	r.Delete("/api/combos/{id}", dashH.HandleDeleteCombo)
 
 	r.Get("/api/proxy-pools", dashH.HandleGetProxyPools)
@@ -262,6 +359,14 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Put("/api/proxy-pools/{id}", dashH.HandleUpdateProxyPool)
 	r.Delete("/api/proxy-pools/{id}", dashH.HandleDeleteProxyPool)
 	r.Post("/api/proxy-pools/{id}/test", dashH.HandleTestProxyPool)
+	// Test All: one background pass over every pool (bounded concurrency),
+	// with its progress read back from the same static path. Registered here
+	// as well as in dashboard.RegisterRoutes because that table is mounted by
+	// tests only — a route added there alone 404s on the real server. The
+	// static segment wins over {id} in chi, so it cannot be shadowed by the
+	// parameterised pool routes above.
+	r.Post("/api/proxy-pools/test-all", dashH.HandleTestAllProxyPools)
+	r.Get("/api/proxy-pools/test-all", dashH.HandleGetProxyPoolHealthJob)
 
 	// Relay deploy endpoints. Dashboard reads/writes, not engine traffic: the
 	// SPA reaches them with its session cookie, exactly like the pool CRUD
@@ -278,6 +383,9 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/keys", dashH.HandleCreateApiKey)
 	// Static segment before /api/keys/{id}, which would read "import" as an id.
 	r.Post("/api/keys/import", dashH.HandleImportApiKey)
+	// Bulk delete (#2659): the static segment precedes /api/keys/{id}, which
+	// would otherwise read "bulk" as an id and delete nothing while answering ok.
+	r.Delete("/api/keys/bulk", dashH.HandleBulkDeleteApiKeys)
 	r.Delete("/api/keys/{id}", dashH.HandleDeleteApiKey)
 	r.Put("/api/keys/{id}/toggle", dashH.HandleToggleApiKey)
 	r.Put("/api/keys/{id}/limit", dashH.HandleUpdateApiKeyLimit)
@@ -288,12 +396,22 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Put("/api/keys/{id}/models", dashH.HandleSetApiKeyModels)
 	r.Get("/api/keys/{id}/budget", dashH.HandleGetApiKeyBudget)
 	r.Put("/api/keys/{id}", dashH.HandleUpdateApiKey)
+	// Model access groups (#2717): named pattern sets an API key's allowlist
+	// references as group:<name>; membership resolves at request time.
+	r.Get("/api/model-groups", dashH.HandleListModelGroups)
+	r.Put("/api/model-groups/{name}", dashH.HandleSetModelGroup)
+	r.Delete("/api/model-groups/{name}", dashH.HandleDeleteModelGroup)
 	r.Get("/api/plans", dashH.HandleListPlans)
 	r.Post("/api/plans", dashH.HandleCreatePlan)
 	r.Get("/api/plans/{id}", dashH.HandleGetPlan)
 	r.Put("/api/plans/{id}", dashH.HandleUpdatePlan)
 	r.Delete("/api/plans/{id}", dashH.HandleDeletePlan)
 	r.Get("/api/plans/{id}/keys", dashH.HandlePlanKeys)
+	// Key Templates (#2707): named policy snapshots. Static /preview segment
+	// before any parameterised sibling, same rule as /api/keys/import.
+	r.Get("/api/key-templates", dashH.HandleListKeyTemplates)
+	r.Post("/api/key-templates", dashH.HandleCreateKeyTemplate)
+	r.Post("/api/key-templates/preview", dashH.HandlePreviewKeyTemplate)
 	r.Get("/api/metrics", observ.Handler().ServeHTTP)
 	r.Get("/api/vault/status", dashH.HandleGetVaultStatus)
 	r.Get("/api/guardrails/policies", dashH.HandleGetGuardrailPolicies)
@@ -301,6 +419,7 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Put("/api/guardrails/policies/{id}", dashH.HandleUpdateGuardrailPolicy)
 	r.Delete("/api/guardrails/policies/{id}", dashH.HandleDeleteGuardrailPolicy)
 	r.Get("/api/guardrails/logs", dashH.HandleListGuardrailLogs)
+	r.Get("/api/guardrails/stats", dashH.HandleGuardrailStats)
 	r.Post("/api/vault/rotate", dashH.HandleRotateVault)
 	r.Get("/api/models/custom", dashH.HandleGetCustomModels)
 	r.Get("/api/models/caps", dashH.HandleGetModelCaps)
@@ -308,6 +427,8 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Delete("/api/models/custom/{key}", dashH.HandleDeleteCustomModel)
 	r.Get("/api/models/disabled", dashH.HandleGetDisabledModels)
 	r.Get("/api/models/inventory", dashH.HandleGetModelInventory)
+	r.Get("/api/models/routable", dashH.HandleGetRoutableModels)
+	r.Get("/api/models/route-check", dashH.HandleCheckModelRoute)
 	// mediaH needs the chat handler every chat-lane probe is forwarded through,
 	// so it is built with chatH — not the nil-chat relay handler below, whose
 	// probes would panic instead of reaching the provider.
@@ -324,9 +445,11 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Post("/api/models/auto-disable", dashH.HandleAutoDisableModels)
 	r.Get("/api/models/health", dashH.HandleGetModelHealth)
 	r.Put("/api/models/health", dashH.HandleSaveModelHealth)
+	r.Get("/api/monitoring", dashH.HandleGetMonitoring)
 	r.Get("/api/models/alias", dashH.HandleGetModelAliases)
 	r.Get("/api/models/deprecations", dashH.HandleGetModelDeprecations)
 	r.Post("/api/models/sync", dashH.HandleSyncProviderModels)
+	r.Post("/api/models/live-catalog/refresh", dashH.HandleRefreshLiveCatalogs)
 	r.Put("/api/models/alias", dashH.HandleSetModelAlias)
 	r.Delete("/api/models/alias", dashH.HandleDeleteModelAlias)
 
@@ -335,6 +458,15 @@ func SetupDashboardRoutes(r chi.Router, repo *db.Repo, chatH *chat.ChatHandler) 
 	r.Patch("/api/settings", dashH.HandleUpdateSettings)
 	r.Put("/settings", dashH.HandleUpdateSettings)
 	r.Patch("/settings", dashH.HandleUpdateSettings)
+	r.Get("/api/settings/webhook-events", dashH.HandleGetWebhookEvents)
+	r.Post("/api/settings/webhook-events", dashH.HandleUpdateWebhookEvents)
+
+	// TOTP second factor for dashboard login (issue #2663). Operator control +
+	// credential material (the setup response carries the pending secret), so
+	// it is always-protected: session cookie or CLI token, never a client API
+	// key — see IsAlwaysProtectedPath in internal/middleware.
+	r.Get("/api/auth/totp", dashH.HandleAuthTotpGet)
+	r.Post("/api/auth/totp", dashH.HandleAuthTotpPost)
 
 	// Settings backup/restore + outbound proxy diagnostics (profile page)
 	r.Get("/api/settings/database", dashH.HandleExportDatabase)

@@ -2,9 +2,11 @@ package dashboard
 
 import (
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/handlerutil"
@@ -23,11 +25,17 @@ import (
 
 // maxAPIKeyNameLen bounds the operator-facing key name. The name is echoed in
 // every /api/keys response and rendered in the dashboard list, so a pasted
-// megabyte would ride along on each call.
-const maxAPIKeyNameLen = 200
+// megabyte would ride along on each call. The bound matches the upstream
+// dashboard (issue #2626): the name and note are one editable pair, and a
+// client that enforces a stricter bound than the server rejects would be
+// dead weight either side of the wire.
+const maxAPIKeyNameLen = 100
 
-// maxAPIKeyNoteLen bounds the operator-facing note the same way (issue #2318).
-const maxAPIKeyNoteLen = 1000
+// maxAPIKeyNoteLen bounds the operator-facing note the same way (issues #2318
+// and #2626). Aligned with maxAPIKeyNameLen and upstream's 500: the note is
+// read off the same list and edit dialog as the name, so the two bounds are
+// one contract rather than two numbers to remember.
+const maxAPIKeyNoteLen = 500
 
 // HandleUpdateApiKey handles PUT /api/keys/{id}, a partial update: an omitted
 // field is left as stored rather than reset.
@@ -71,9 +79,23 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		// ContextLimit caps the context window one request from this key may
 		// use, in tokens. It is a separate axis from the token quota, which
 		// bounds what the key may spend over its whole life.
-		ContextLimit *int    `json:"contextLimit"`
-		ExpiresAt    *string `json:"expiresAt"`
-		Metadata     *string `json:"metadata"`
+		ContextLimit *int `json:"contextLimit"`
+		// #2721 per-session caps. Pointers so an omitted field leaves the
+		// stored value alone; an explicit 0/false is a deliberate disable,
+		// which is what the dashboard sends when the operator blanks the
+		// field.
+		MaxBudgetPerSession *int64 `json:"maxBudgetPerSession"`
+		MaxIterations       *int   `json:"maxIterations"`
+		RequireSessionID    *bool  `json:"requireSessionID"`
+		// #2723 temporary budget top-up. Pointers so an omitted field leaves
+		// the stored raise alone; an explicit 0/"" clears it. A re-send
+		// REPLACES the previous raise (the write below is unconditional) —
+		// increases never stack, and the base limitMicros is never edited by
+		// this form.
+		TempBudgetIncreaseMicros *int64  `json:"tempBudgetIncreaseMicros"`
+		TempBudgetExpiry         *string `json:"tempBudgetExpiry"`
+		ExpiresAt                *string `json:"expiresAt"`
+		Metadata                 *string `json:"metadata"`
 		// F-3: the reusable policy template this key inherits from. Pointer so
 		// an omitted field leaves the assignment alone; an empty string is a
 		// deliberate "detach from the plan".
@@ -207,6 +229,53 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "contextLimit: "+err.Error())
 		return
 	}
+	// Per-session caps (#2721). The same merge rule as the period budget: an
+	// omitted field keeps what is stored, an explicit zero clears the axis.
+	sessBudget := existing.MaxBudgetPerSession
+	if req.MaxBudgetPerSession != nil {
+		if *req.MaxBudgetPerSession < 0 {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "maxBudgetPerSession: must be zero or a positive amount")
+			return
+		}
+		sessBudget = *req.MaxBudgetPerSession
+	}
+	sessIters := existing.MaxIterations
+	if req.MaxIterations != nil {
+		if *req.MaxIterations < 0 {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "maxIterations: must be zero or a positive count")
+			return
+		}
+		sessIters = *req.MaxIterations
+	}
+	sessRequire := existing.RequireSessionID
+	if req.RequireSessionID != nil {
+		sessRequire = *req.RequireSessionID
+	}
+	// The temporary top-up (#2723). The same merge rule as the other
+	// amounts: an omitted field keeps what is stored, an explicit value
+	// replaces the previous raise wholesale.
+	tempRaise := existing.TempBudgetIncreaseMicros
+	if req.TempBudgetIncreaseMicros != nil {
+		if *req.TempBudgetIncreaseMicros < 0 {
+			handlerutil.WriteJSONError(w, http.StatusBadRequest, "tempBudgetIncreaseMicros: must be zero or a positive amount")
+			return
+		}
+		tempRaise = *req.TempBudgetIncreaseMicros
+	}
+	tempExpiry := existing.TempBudgetExpiry
+	if req.TempBudgetExpiry != nil {
+		tempExpiry = strings.TrimSpace(*req.TempBudgetExpiry)
+		if tempExpiry != "" {
+			// The expiry is a point in time, not a length: 422 (LiteLLM
+			// parity) on a bare duration like "30d". A duration would
+			// otherwise store unparseable and silently raise nothing.
+			if _, err := time.Parse(time.RFC3339, tempExpiry); err != nil {
+				handlerutil.WriteJSONError(w, http.StatusUnprocessableEntity,
+					"tempBudgetExpiry: must be an RFC3339 timestamp (e.g. 2026-12-31T23:59:59Z), not a duration like 30d")
+				return
+			}
+		}
+	}
 
 	// Every field is validated before the first write, so a refused request
 	// leaves the row exactly as it was instead of applying the fields that
@@ -299,6 +368,19 @@ func (h *DashboardHandler) HandleUpdateApiKey(w http.ResponseWriter, r *http.Req
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// The per-session caps are written unconditionally for the same reason:
+	// the merged values are in hand and an explicit zero clears the axis.
+	if err := h.Repo.SetApiKeySessionCaps(id, sessBudget, sessIters, sessRequire); err != nil {
+		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	// The top-up is written unconditionally for the same reason: the merged
+	// values are in hand, an explicit zero clears the axis, and a re-send
+	// must REPLACE the stored raise rather than add to it.
+	if err := h.Repo.SetApiKeyTempBudget(id, tempRaise, tempExpiry); err != nil {
+		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
 	if req.ExpiresAt != nil {
 		if err := h.Repo.SetApiKeyExpiry(id, expiresAt); err != nil {
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
@@ -367,6 +449,25 @@ func mergeLimit(patch, existing *int) (int, error) {
 		return 0, errNegativeLimit
 	}
 	return *patch, nil
+}
+
+// validateCreateKeyBudget validates the optional budget fields POST /api/keys
+// accepts (issue #2724), the same rules and messages the policy editor
+// (HandleUpdateApiKey) enforces, so a key can be bounded the moment it is
+// created and the two key forms cannot drift apart on what a budget may be.
+// An explicit 0 is a valid "no budget" — the copy-on-create default must not
+// override it — and an omitted period leaves the engine's monthly fallback.
+func validateCreateKeyBudget(limitMicros *int64, budgetPeriod *string) error {
+	if limitMicros != nil && *limitMicros < 0 {
+		return errors.New("limitMicros: must be zero or a positive amount")
+	}
+	if budgetPeriod != nil {
+		period := strings.TrimSpace(*budgetPeriod)
+		if period != "" && !db.IsValidPlanPeriod(period) {
+			return errors.New("budgetPeriod: must be daily, weekly, monthly or total")
+		}
+	}
+	return nil
 }
 
 var errNegativeLimit = errNegative("must be zero (unlimited) or a positive count")

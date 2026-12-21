@@ -105,13 +105,16 @@ func newUsageBundleRepo(t *testing.T) *Repo {
 	t.Helper()
 	db, cleanup := setupTestDB(t)
 	t.Cleanup(cleanup)
-	// The shared setup carries the tables these writes target; the bundle's own
-	// queries are asserted against them below.
+	// The shared setup carries the tables these writes target; the bundle's
+	// own queries are asserted against them below. id + sessionTag keep the
+	// fixture's ledger in the real schema's shape: the row id is the by-run
+	// read's correlation key and EnsureAdditiveColumns alone cannot add it.
 	for _, stmt := range []string{
 		`CREATE TABLE IF NOT EXISTS usageHistory (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			timestamp TEXT, provider TEXT, model TEXT, connectionId TEXT, apiKey TEXT,
 			clientKey TEXT, endpoint TEXT, promptTokens INTEGER, completionTokens INTEGER,
-			cost REAL, status TEXT, tokens TEXT, meta TEXT
+			cost REAL, status TEXT, tokens TEXT, meta TEXT, tags TEXT, sessionTag TEXT
 		);`,
 		`CREATE TABLE IF NOT EXISTS requestDetails (
 			id TEXT PRIMARY KEY, timestamp TEXT, provider TEXT, model TEXT,
@@ -121,6 +124,10 @@ func newUsageBundleRepo(t *testing.T) *Repo {
 		if _, err := db.Exec(stmt); err != nil {
 			t.Fatalf("create table: %v", err)
 		}
+	}
+	// The agent-session aggregate (#2710) is the bundle's third write target.
+	if err := EnsureAgentSessionTables(db); err != nil {
+		t.Fatalf("agent session tables: %v", err)
 	}
 	return NewRepo(db)
 }

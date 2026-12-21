@@ -15,9 +15,11 @@ import (
 	"9router/proxy/internal/detection"
 	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/log"
+	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
 	"9router/proxy/internal/translator"
 	"9router/proxy/internal/usagetracker"
+	"9router/proxy/internal/webhook"
 )
 
 const maxPersistedErrorLen = 512
@@ -44,6 +46,7 @@ func (h *ChatHandler) LogFailure(
 	if usage == nil {
 		usage = &translator.OpenAIUsage{}
 	}
+	omit := logOmissionFromContext(ctx)
 	now := time.Now().UTC()
 	reqID := fmt.Sprintf("%d-%s", now.UnixMilli(), info.Model)
 	tokens := map[string]int{
@@ -81,8 +84,14 @@ func (h *ChatHandler) LogFailure(
 		message = "request failed"
 	}
 	message = sanitizeDetailError(message)
+	// An omitted response (#2691) stores no response-derived text: the error
+	// message is the upstream body's text as often as not. The status code
+	// the row carries beside it stays, so the failure stays diagnosable.
+	if omit.omitResponse {
+		message = omitMarker
+	}
 	var responseContent string
-	if metrics != nil {
+	if metrics != nil && !omit.omitResponse {
 		responseContent = metrics.ResponseBuf.String()
 		if len(responseContent) > constants.MaxResponseContentLen {
 			responseContent = truncateDetailText(responseContent, constants.MaxResponseContentLen, "...[truncated]")
@@ -103,6 +112,15 @@ func (h *ChatHandler) LogFailure(
 	tools := detection.ExtractToolCallsFromOpenAIMessages(openaiReq.Messages)
 	findings := detection.DetectLoops(tools, message)
 	var loopWarning string
+
+	// Per-request omission (#2691), same narrowing as the success path: the
+	// omitted request body is never captured, only marked.
+	var reqMsgs []loggedMessage
+	if !omit.omitRequest {
+		reqMsgs = extractMessagesForLogging(openaiReq.Messages)
+	} else {
+		reqMsgs = []loggedMessage{{Content: omitMarker}}
+	}
 
 	failurePayload := map[string]any{
 		"id":             reqID,
@@ -126,7 +144,7 @@ func (h *ChatHandler) LogFailure(
 			"total": latencyMs,
 		},
 		"tokens":   tokens,
-		"request":  map[string]any{"messages": extractMessagesForLogging(openaiReq.Messages)},
+		"request":  map[string]any{"messages": reqMsgs},
 		"response": map[string]any{"error": message, "status": statusCode, "content": responseContent},
 	}
 	if len(findings) > 0 {
@@ -137,6 +155,9 @@ func (h *ChatHandler) LogFailure(
 	if rec := FallbackAttemptRecorderFrom(ctx); rec != nil {
 		if attempts := rec.Snapshot(); len(attempts) > 0 {
 			failurePayload["attempts"] = attempts
+		}
+		if decision := rec.RouteDecision(info, status, statusCode, latencyMs); len(decision) > 0 {
+			failurePayload["routeDecision"] = decision
 		}
 	}
 	// The settings read decides whether a row is written at all, so the mask
@@ -155,6 +176,17 @@ func (h *ChatHandler) LogFailure(
 	}
 
 	isProxyBlocked := upstreamErr != nil && strings.Contains(string(upstreamErr.Body), `"proxy_error"`)
+
+	// Per-request spam capture (#2661): a failed request is the one the abuse
+	// view exists to rank, so the failure terminal writes its row beside the
+	// detail insert — same off-path writer, same masked client key the
+	// success path stores. No capture middleware stamp (internal callers,
+	// fixtures) means no row.
+	clientKey := ""
+	if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil {
+		clientKey = maskAPIKey(caller.Key)
+	}
+	spamRow := spamCaptureFromContext(ctx, clientKey, status, statusCode)
 
 	failureRepo := h.Repo
 	failureID, failureProvider := reqID, info.Provider
@@ -178,6 +210,11 @@ func (h *ChatHandler) LogFailure(
 		if !isProxyBlocked {
 			h.upsertDailyUsageError(failureProvider, failureModel, failureEndpoint, failureConn, failureAPIKey, status)
 		}
+		if spamRow != nil {
+			if insertErr := failureRepo.InsertSpamRequest(*spamRow); insertErr != nil {
+				log.Error("usage", "insert spam request failed", "error", insertErr)
+			}
+		}
 	})
 
 	usagetracker.GetTracker().PushRecent(usagetracker.RecentRequest{
@@ -192,10 +229,27 @@ func (h *ChatHandler) LogFailure(
 		ComboName:        info.ComboName,
 		LatencyMs:        latencyMs,
 		LoopWarning:      loopWarning,
+		RequestID:        reqID,
 	}, h.Repo)
 
 	observ.RecordRequest(info.Provider, info.Model, info.Endpoint, statusCode)
 	observ.RecordDuration(info.Provider, info.Model, time.Duration(latencyMs)*time.Millisecond)
+
+	// Provider-error webhook (issue #2665): the failure terminal mirrors the
+	// success one, carrying the status the client saw and the sanitized,
+	// bounded diagnostic message. Aggregates only, fire-and-forget.
+	if s := h.settingsForRequest(ctx); s != nil && s.WebhookEnabled && s.WebhookEvents.Error {
+		webhook.Notify("error", map[string]any{
+			"event":      "error",
+			"name":       "request_failed",
+			"provider":   info.Provider,
+			"model":      info.Model,
+			"endpoint":   info.Endpoint,
+			"statusCode": statusCode,
+			"status":     status,
+			"message":    message,
+		})
+	}
 }
 
 func metricsTTFT(metrics *streamMetrics) int64 {

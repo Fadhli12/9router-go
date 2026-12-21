@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -45,7 +46,26 @@ func (h *ChatHandler) getBestConnection(provider string, connectionID string, ex
 	return h.getBestConnectionWithContext(context.Background(), provider, connectionID, excludeIDs, model, excludePools...)
 }
 
+// getBestConnectionWithContext runs the exclusive-lease fence around the
+// selection: a fenced request must hold the lease it presents and is pinned
+// to it, and the connection the selection settles on is claimed for the
+// lease's TTL before the request may use it.
 func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider string, connectionID string, excludeIDs []string, model string, excludePools ...map[string]bool) (*models.ProviderConnection, *ConnectionData, error) {
+	connectionID, leaseErr := applyExclusiveLeaseFence(ctx, connectionID)
+	if leaseErr != nil {
+		return nil, nil, leaseErr
+	}
+	conn, connData, err := h.selectConnection(ctx, provider, connectionID, excludeIDs, model, excludePools...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if leaseErr := claimForRequest(exclusiveLeaseFromContext(ctx), conn.ID); leaseErr != nil {
+		return nil, nil, leaseErr
+	}
+	return conn, connData, nil
+}
+
+func (h *ChatHandler) selectConnection(ctx context.Context, provider string, connectionID string, excludeIDs []string, model string, excludePools ...map[string]bool) (*models.ProviderConnection, *ConnectionData, error) {
 	// The combo loop health-checks every candidate before dialing here
 	// (combo.go "skip unhealthy") and logs the skip; repeating the scan
 	// inside the selector doubled the query cost and only re-logged it.
@@ -84,6 +104,15 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 		// always scopes the lookup to the provider).
 		if conn.Provider != provider {
 			return nil, nil, fmt.Errorf("connection %s belongs to provider %s, not %s", connectionID, conn.Provider, provider)
+		}
+		// Auxiliary activity fails closed on a leased connection. A probe, a
+		// ping or an unmanaged client pin must not spend the lessee's account:
+		// the boundary is exactly the leased check, no eligibility carve-out
+		// (spec: isConnectionUnavailableToAuxiliaryActivity). The owner's own
+		// lease passes through to the fence below.
+		if holder := exclusiveLeases.holderOf(connectionID); holder != nil && !leaseOwns(exclusiveLeaseFromContext(ctx), holder) {
+			return nil, nil, leaseRefusal(http.StatusConflict, leaseReasonCapUnavail,
+				"connection "+connectionID+" is exclusively leased")
 		}
 		// Upstream resolves the pin inside availableConnections
 		// (src/sse/services/auth.js:143-148), so a disabled or model-locked
@@ -133,6 +162,7 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 			return nil, nil, fmt.Errorf("connection %s is disabled; a probe is not redirected to another account", connectionID)
 		}
 		if ineligible {
+			invalidateLeaseForPinDrop(ctx, reason)
 			log.Warn("connections", "pinned connection ineligible, falling back to strategy",
 				"provider", provider, "conn", conn.ID, "reason", reason)
 			connectionID = ""
@@ -206,6 +236,32 @@ func (h *ChatHandler) getBestConnectionWithContext(ctx context.Context, provider
 		connections = filterExpiredQoderConnections(provider, connections)
 		if len(connections) == 0 {
 			return nil, nil, fmt.Errorf("no active connections for provider: %s", provider)
+		}
+
+		// Tag-based routing (issue #2677, upstream tagRouter.ts): a request
+		// carrying metadata.tags narrows the eligible pool before the strategy
+		// orders it. Untagged requests keep every connection; a tagged request
+		// that matches nothing is a real refusal, not a silent broadening.
+		if rt := routingTagsFromContext(ctx); rt.armed() {
+			connections = filterConnectionsByRoutingTags(connections, rt)
+			if len(connections) == 0 {
+				return nil, nil, fmt.Errorf("no connection for provider %s matches routing tags %s", provider, strings.Join(rt.tags, ","))
+			}
+		}
+
+		// A leased connection is invisible to everyone but its owner. The
+		// occupancy filter sits before the strategy so no rotation step — and no
+		// session-affinity pin — can spend the lessee's account (spec:
+		// getExclusiveLeaseOccupancy filtering the candidate list).
+		connections = exclusiveLeases.filterCandidates(connections, leaseOwnerOf(ctx))
+		if len(connections) == 0 {
+			// Every candidate is leased by someone else: the capacity
+			// refusal names the lease, because "no active connections"
+			// would read as an empty provider (spec:
+			// LEASE_CAPACITY_UNAVAILABLE with the soonest expiry).
+			return nil, nil, leaseErrorWithRetry(leaseRefusal(http.StatusTooManyRequests, leaseReasonCapUnavail,
+				"exclusive managed session capacity is temporarily unavailable"),
+				exclusiveLeases.retryAfter())
 		}
 
 		// Service-kind and media eligibility filter: connections with
@@ -572,6 +628,15 @@ func (h *ChatHandler) pinnedConnectionIneligible(ctx context.Context, conn *mode
 
 	if !codexAccountServesModel(conn, model) {
 		return true, "model not enabled on account"
+	}
+
+	// Tag-based routing (issue #2677, upstream tagRouter.ts): a request
+	// carrying metadata.tags must not be served by a connection the steer
+	// excludes — the per-candidate gate keeps every dispatch path that pins
+	// a candidate (the account-fallback loop, the combo loops) behind the
+	// same filter the strategy pool applies.
+	if rt := routingTagsFromContext(ctx); rt.armed() && !matchesRoutingTags(connectionRoutingTags(conn), rt.tags, rt.matchMode) {
+		return true, "routing tags " + strings.Join(rt.tags, ",")
 	}
 
 	settings := h.settingsForRequest(ctx)

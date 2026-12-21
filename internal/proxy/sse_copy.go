@@ -25,6 +25,14 @@ const (
 	sseTruncatedTerminal = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"network_error\"}]}\n\n"
 )
 
+// SSETruncatedTerminal and SSEDoneFrame are the closing frames the chat
+// passthrough relay synthesizes when an upstream it relays ends without them —
+// the same frames sseCopier writes on the executor lanes (issue #2914).
+const (
+	SSETruncatedTerminal = sseTruncatedTerminal
+	SSEDoneFrame         = sseDoneFrame
+)
+
 const (
 	// maxSSEHoldback caps the unterminated line fragment held back between
 	// reads. A real sentinel line (`data: [DONE]`) is a few dozen bytes, so
@@ -418,7 +426,9 @@ func (c *sseCopier) finish() error {
 			return c.writeDoneLine()
 		}
 		if !c.swallowInbandError(frag) {
-			_ = c.writeRaw(frag)
+			if err := c.writeRaw(frag); err != nil {
+				return err
+			}
 		}
 	}
 	if c.seenSSE {
@@ -432,11 +442,17 @@ func (c *sseCopier) finish() error {
 			}
 			return c.writeErrorClose()
 		}
-		_ = c.ensureBlank()
-		if !c.hasTerminal {
-			_ = c.writeRaw([]byte(sseTruncatedTerminal))
+		if err := c.ensureBlank(); err != nil {
+			return err
 		}
-		_ = c.writeRaw([]byte(sseDoneFrame))
+		if !c.hasTerminal {
+			if err := c.writeRaw([]byte(sseTruncatedTerminal)); err != nil {
+				return err
+			}
+		}
+		if err := c.writeRaw([]byte(sseDoneFrame)); err != nil {
+			return err
+		}
 		c.hasDone = true
 	}
 	return c.inbandFailure()

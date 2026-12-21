@@ -2,11 +2,13 @@ package chat
 
 import (
 	"context"
-	json "encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
+
+	json "encoding/json/v2"
 
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/providers"
@@ -138,6 +140,9 @@ func (h *ChatHandler) tierSeatSatisfies(ctx context.Context, seat string, hard [
 	providerID, modelID := "", thinking.StripSuffix(seat)
 	if info != nil {
 		providerID, modelID = info.Provider, thinking.StripSuffix(info.Model)
+		if liveCatalogProviderSuspended(providerID) {
+			return false
+		}
 	}
 	caps := providers.GetCapabilitiesForModel(providerID, modelID)
 	// Live feeds publish vision among the input modalities. A stated value is
@@ -145,12 +150,12 @@ func (h *ChatHandler) tierSeatSatisfies(ctx context.Context, seat string, hard [
 	// false from a field the feed never published, so only the former may deny
 	// the static catalog. Feeds do not publish pdf/videoInput, so those stay
 	// static; this override never invents another modality.
-	if live := h.tierLiveCapabilities(ctx, info, modelID); live != nil {
-		switch {
-		case live.VisionKnown:
+	if slices.Contains(hard, "vision") {
+		if live := h.tierLiveCapabilities(ctx, info, modelID); live != nil && (live.VisionKnown || live.Vision) {
 			caps.Vision = live.Vision
-		case live.Vision:
-			caps.Vision = true
+		}
+		if liveCatalogProviderSuspended(providerID) {
+			return false
 		}
 	}
 	for _, capability := range hard {
@@ -250,20 +255,25 @@ func pickTierConnection(conns []*ProviderConnection, connectionID string) *Provi
 	return nil
 }
 
-// tierLiveFeed resolves one connection's live catalog to a model-id map. The
-// fetch runs once per request and connection even under concurrent fusion
-// panels; a cancelled request ctx aborts it inside resolveLiveCatalog.
+// tierLiveFeed resolves one connection's live vision capabilities. A cold
+// catalog is fetched only for routing proof, not for the /v1/models listing.
 func (h *ChatHandler) tierLiveFeed(ctx context.Context, conn *ProviderConnection) map[string]*LiveCapabilities {
-	if conn == nil {
+	if ctx == nil || ctx.Err() != nil || conn == nil || liveCatalogProviderSuspended(conn.Provider) {
 		return nil
 	}
 	resolve := func() map[string]*LiveCapabilities {
 		var connData ConnectionData
-		if conn.Data != "" {
-			_ = json.Unmarshal([]byte(conn.Data), &connData)
+		if conn.Data != "" && json.Unmarshal([]byte(conn.Data), &connData) != nil {
+			return nil
+		}
+		if pinnedEnabledModels(&connData) || !hasLiveCatalogResolver(conn.Provider) {
+			return nil
 		}
 		models := h.resolveLiveCatalog(ctx, conn, &connData, conn.Provider)
 		if len(models) == 0 {
+			models = h.refreshTierLiveCatalog(ctx, conn, &connData)
+		}
+		if len(models) == 0 || ctx.Err() != nil {
 			return nil
 		}
 		out := make(map[string]*LiveCapabilities, len(models))

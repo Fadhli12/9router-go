@@ -12,6 +12,7 @@ export interface CliToolSettingsResponse {
     model?: string
     tiers?: Record<string, string>
     autoCompactWindow?: string | number
+    compactModel?: string
   }
   message?: string
 }
@@ -23,6 +24,8 @@ export interface CliToolSettingsApplyPayload {
   models?: unknown[]
   tiers?: Record<string, string>
   autoCompactWindow?: string
+  /** Claude-only: the model its conversation-compaction turns are served by. Empty removes the override. */
+  compactModel?: string
 }
 
 export interface CliToolSettingsApplyResponse {
@@ -148,12 +151,25 @@ export interface ProviderNodeLimits {
   concurrency: number
   tokenQuota: number
   queueTimeoutMs: number
+  /** Per-wait bound against the node's upstream (issue #2686). 0 inherits the global totalRequestTimeoutMs. */
+  upstreamTimeoutMs: number
   quotaResetId: number
   contractExpiresAt?: string
   usedTokens: number
   expired: boolean
   rpmUsedWindow: number
   activeConcurrency: number
+  /** Per-period spend budget (issue #2689), USD micros; 0 = no ceiling. */
+  costLimitMicros: number
+  /** daily | weekly | monthly | total; absent reads as the monthly default. */
+  costPeriod?: string
+  costAlertPct: number
+  costHardCutoff: boolean
+  /** The state the dispatch gate enforces right now. */
+  budgetSpendMicros: number
+  /** ok | approaching | exhausted; absent when no ceiling is set. */
+  budgetStatus?: string
+  budgetResetAt?: string
 }
 
 /**
@@ -167,8 +183,15 @@ export interface ProviderNodeLimitsPatch {
   concurrency?: number
   tokenQuota?: number
   queueTimeoutMs?: number
+  /** Whole-call (non-stream) / per-chunk-gap (stream) bound in ms; 0 inherits the global. */
+  upstreamTimeoutMs?: number
   /** RFC3339 or a date (YYYY-MM-DD); "" clears the expiry. */
   contractExpiresAt?: string
+  /** USD micros; 0 clears the spend budget. */
+  costLimitMicros?: number
+  costPeriod?: string
+  costAlertPct?: number
+  costHardCutoff?: boolean
 }
 
 /**
@@ -479,6 +502,28 @@ export interface LoginResponse {
   retryAfter?: number
   resetHint?: string
   remainingBeforeLock?: number
+  /** Set when the password verified but the TOTP second factor rejected the code. */
+  totpRequired?: boolean
+}
+
+// TOTP second factor for dashboard login (issue #2663).
+export interface TotpStatus {
+  enabled: boolean
+  backupCodesRemaining: number
+  hasPendingSetup: boolean
+}
+
+export interface TotpSetupResponse {
+  secret: string
+  otpauthUrl: string
+  backupCodes: string[]
+}
+
+export interface TotpActionResult {
+  success: boolean
+  enabled?: boolean
+  error?: string
+  setup?: TotpSetupResponse
 }
 
 export interface SemanticCacheStats {

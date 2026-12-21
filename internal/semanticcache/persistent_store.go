@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"9router/proxy/internal/log"
@@ -75,6 +76,9 @@ type PersistentLRUStore struct {
 	ttl         time.Duration
 	stopJanitor chan struct{}
 	closeOnce   sync.Once
+	janitorOnce sync.Once
+
+	janitorStartedFlag atomic.Bool
 }
 
 // NewPersistentStore creates an LRUStore backed by SQLite disk persistence.
@@ -100,10 +104,33 @@ func NewPersistentStore(db *sql.DB, maxEntries int, ttl time.Duration) *Persiste
 	if err := store.Hydrate(context.Background()); err != nil && cacheTablePresent(context.Background(), db) {
 		log.Warn("semantic-cache", "hydrate from disk failed; starting cold", "error", err)
 	}
-	if ttl > 0 {
-		store.startJanitor(1 * time.Hour)
-	}
 	return store
+}
+
+// StartJanitor launches the periodic InvalidateOlderThan sweep (1h cadence).
+// Construction deliberately does NOT start it: ChatHandler is also built for
+// short-lived dashboard sub-handlers, and one goroutine per construction leaked
+// until the integration suite spent its whole budget parked on their tickers.
+// The long-lived boot (router_routes.go / router.go) starts exactly one.
+func (p *PersistentLRUStore) StartJanitor() {
+	p.janitorOnce.Do(func() {
+		if p.ttl > 0 {
+			p.janitorStartedFlag.Store(true)
+			p.startJanitor(1 * time.Hour)
+		}
+	})
+}
+
+// janitorStarted reports whether the sweep goroutine is running.
+func (p *PersistentLRUStore) janitorStarted() bool { return p.janitorStartedFlag.Load() }
+
+// janitorCount is 1 once the sweep runs, 0 before; the Once makes a second
+// StartJanitor a no-op.
+func (p *PersistentLRUStore) janitorCount() int {
+	if p.janitorStartedFlag.Load() {
+		return 1
+	}
+	return 0
 }
 
 func (p *PersistentLRUStore) startJanitor(interval time.Duration) {
@@ -147,7 +174,7 @@ func (p *PersistentLRUStore) Hydrate(ctx context.Context) error {
 	}
 
 	query := `
-SELECT key, model, responseBody, contentType, storedAt, hitCount, tokensSaved
+SELECT key, model, responseBody, contentType, storedAt, hitCount, tokensSaved, ttlMs
 FROM semanticCacheEntries`
 	args := []any{}
 	if cutoff != "" {
@@ -166,13 +193,20 @@ FROM semanticCacheEntries`
 			key, model, contentType, storedAtStr string
 			body                                 []byte
 			hitCount, tokensSaved                int64
+			ttlMs                                sql.NullInt64
 		)
-		if err := rows.Scan(&key, &model, &body, &contentType, &storedAtStr, &hitCount, &tokensSaved); err != nil {
+		if err := rows.Scan(&key, &model, &body, &contentType, &storedAtStr, &hitCount, &tokensSaved, &ttlMs); err != nil {
 			return fmt.Errorf("PersistentLRUStore.Hydrate scan: %w", err)
 		}
 		storedAt, ok := parseStoredAt(storedAtStr)
 		if !ok {
 			storedAt = time.Now()
+		}
+		// Rows written before ttlMs existed carry NULL and hydrate with a zero
+		// override: they keep the historical global-TTL behaviour.
+		var ttl time.Duration
+		if ttlMs.Valid {
+			ttl = time.Duration(ttlMs.Int64) * time.Millisecond
 		}
 		_ = p.lru.Put(ctx, key, Entry{
 			Key:          key,
@@ -182,6 +216,7 @@ FROM semanticCacheEntries`
 			StoredAt:     storedAt,
 			HitCount:     hitCount,
 			TokensSaved:  tokensSaved,
+			TTL:          ttl,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -207,13 +242,14 @@ func (p *PersistentLRUStore) Put(ctx context.Context, key string, e Entry) error
 		storedAtStr := formatStoredAt(e.StoredAt)
 		_, _ = p.db.ExecContext(ctx, `
 INSERT INTO semanticCacheEntries (
-	key, model, responseBody, contentType, storedAt, hitCount, tokensSaved
-) VALUES (?, ?, ?, ?, ?, ?, ?)
+	key, model, responseBody, contentType, storedAt, hitCount, tokensSaved, ttlMs
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(key) DO UPDATE SET
 	model = excluded.model, responseBody = excluded.responseBody,
 	contentType = excluded.contentType, storedAt = excluded.storedAt,
-	hitCount = excluded.hitCount, tokensSaved = excluded.tokensSaved`,
-			key, e.Model, e.ResponseBody, e.ContentType, storedAtStr, e.HitCount, e.TokensSaved,
+	hitCount = excluded.hitCount, tokensSaved = excluded.tokensSaved,
+	ttlMs = excluded.ttlMs`,
+			key, e.Model, e.ResponseBody, e.ContentType, storedAtStr, e.HitCount, e.TokensSaved, e.TTL.Milliseconds(),
 		)
 	}
 	return nil
@@ -254,6 +290,12 @@ func (p *PersistentLRUStore) Clear() {
 // Entries returns active entries from the in-memory LRU.
 func (p *PersistentLRUStore) Entries() []Entry {
 	return p.lru.Entries()
+}
+
+// EntryMetas returns active entries from the in-memory LRU without cloning
+// response bodies (see LRUStore.EntryMetas).
+func (p *PersistentLRUStore) EntryMetas() []Entry {
+	return p.lru.EntryMetas()
 }
 
 // InvalidateByModel deletes matching entries in both memory and SQLite.

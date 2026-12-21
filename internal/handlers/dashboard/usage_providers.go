@@ -76,7 +76,7 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 		return fetchDeepRelayUsage(ctx, apiKey), true
 	case "groq":
 		return fetchGroqUsage(ctx, apiKey), true
-	case "commandcode", "commandcode-goat", "cmc-goat":
+	case "commandcode", "commandcode-go", "commandcode-goat", "cmc-go", "cmc-goat":
 		return fetchCommandCodeUsage(ctx, apiKey), true
 	case "ollama":
 		return fetchOllamaUsage(ctx, apiKey), true
@@ -86,6 +86,19 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 		return fetchQoderUsageAt(ctx, firstNonEmptyStr(accessToken, apiKey), "https://openapi.qoder.com.cn/api/v2/quota/usage"), true
 	case "codebuddy-intl":
 		return fetchCodeBuddyIntlUsage(ctx, accessToken, apiKey), true
+	// These upstreams publish no quota endpoint for third-party clients
+	// (upstream decolua/9router 91c02d64, open-sse/services/usage.js). The
+	// dashboard shows the message instead of a dead quota table.
+	case "chatgpt":
+		return usageResult{
+			message: "OpenAI exposes no quota API for Sign in with ChatGPT. Check plan usage at https://chatgpt.com/settings/usage.",
+			bare:    true,
+		}, true
+	case "workbuddy":
+		return usageResult{
+			message: "WorkBuddy publishes no usage endpoint for third-party clients.",
+			bare:    true,
+		}, true
 	case "kiro":
 		return fetchKiroUsage(ctx, kiroUsageToken(accessToken, apiKey, psd), psd), true
 	case "grok-cli":
@@ -101,7 +114,9 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 	case "google-ai-plan":
 		return fetchGoogleAiPlanUsage(ctx, accessToken), true
 	case "opencode-zen":
-		return fetchOpenCodeZenUsage(ctx, apiKey, connectionBaseURL(data)), true
+		// OAuth (Console) connections carry the bearer on accessToken; API
+		// keys still win (upstream decolua/9router 3fd1242 usage.js).
+		return fetchOpenCodeZenUsage(ctx, firstNonEmptyStr(apiKey, accessToken), connectionBaseURL(data)), true
 	case "free-pi":
 		// GET {origin}/me/stats — the same endpoint the CLI's free_pi_usage
 		// tool reads. free-pi reports credits, not dollars, so the handler maps

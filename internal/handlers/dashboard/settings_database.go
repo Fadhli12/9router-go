@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -35,11 +36,17 @@ func (h *DashboardHandler) HandleExportDatabase(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	scope, err := scopeFromQuery(r.URL.RawQuery)
+	if err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	payload, err := h.exportDatabase(r.Context())
 	if err != nil {
 		writePlainError(w, http.StatusInternalServerError, "Failed to export database")
 		return
 	}
+	applyExportScope(payload, scope)
 
 	nowStr := time.Now().Format("2006-01-02")
 	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="9router-backup-%s.json"`, nowStr))
@@ -100,8 +107,21 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 		return
 	}
 
+	scope, err := scopeFromPayload(payload)
+	if err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := payloadKeysInScope(payload, scope); err != nil {
+		writePlainError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	dryRun := isDryRun(r)
-	report, err := h.importDatabase(r.Context(), payload, dryRun)
+	report, err := h.importDatabase(r.Context(), payload, scope, dryRun)
+	if errors.Is(err, errSafetySnapshot) {
+		writePlainError(w, http.StatusInternalServerError, "Failed to write safety snapshot")
+		return
+	}
 	if err != nil {
 		writePlainError(w, http.StatusBadRequest, err.Error())
 		return
@@ -122,7 +142,7 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 // databaseExport is the backup payload shape shared with the Next dashboard so
 // a backup taken on one runtime restores on the other.
 type databaseExport struct {
-	Settings            map[string]any   `json:"settings,omitempty"`
+	Settings            map[string]any   `json:"settings,omitzero"`
 	ProviderConnections []map[string]any `json:"providerConnections"`
 	ProviderNodes       []map[string]any `json:"providerNodes"`
 	ProxyPools          []map[string]any `json:"proxyPools"`
@@ -132,6 +152,13 @@ type databaseExport struct {
 	CustomModels        []any            `json:"customModels"`
 	MitmAlias           map[string]any   `json:"mitmAlias"`
 	Pricing             map[string]any   `json:"pricing"`
+	// Model access groups (#2717): a key's allowlist can reference a group by
+	// name, so a backup that dropped the definitions would restore keys whose
+	// references resolve to nothing — fail-closed, but a silent policy loss.
+	ModelGroups []map[string]any `json:"modelGroups"`
+	// Scope is set when the download was scoped by section or provider. It
+	// is what tells the restore to leave the unscoped tables alone.
+	Scope *backupScope `json:"scope,omitempty"`
 }
 
 // queryer is the read surface shared by *sql.DB and *sql.Tx, so the export
@@ -163,6 +190,7 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 		ProxyPools:          []map[string]any{},
 		APIKeys:             []map[string]any{},
 		Combos:              []map[string]any{},
+		ModelGroups:         []map[string]any{},
 		ModelAliases:        map[string]any{},
 		CustomModels:        []any{},
 		MitmAlias:           map[string]any{},
@@ -173,8 +201,8 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 	if err != nil {
 		return nil, err
 	}
-	if len(settings) > 0 {
-		out.Settings = stripSecretSettings(settings)
+	if sanitized := stripSecretSettings(settings); len(sanitized) > 0 {
+		out.Settings = sanitized
 	}
 
 	if out.ProviderConnections, err = selectRows(tx,
@@ -189,7 +217,9 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 	if out.ProviderNodes, err = selectRows(tx,
 		`SELECT id, type, name, data, createdAt, updatedAt,
 		        rpmLimit, tpmLimit, concurrencyLimit, tokenQuota, queueTimeoutMs, quotaResetId,
-		        COALESCE(contractExpiresAt, '') AS contractExpiresAt
+		        COALESCE(contractExpiresAt, '') AS contractExpiresAt,
+		        COALESCE(costLimitMicros, 0) AS costLimitMicros, COALESCE(costPeriod, '') AS costPeriod,
+		        COALESCE(costAlertPct, 0) AS costAlertPct, COALESCE(costHardCutoff, 0) AS costHardCutoff
 		   FROM providerNodes`); err != nil {
 		return nil, err
 	}
@@ -200,7 +230,8 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 		// while the restore still looked successful.
 		mergeDataColumn(row, "id", "type", "name", "createdAt", "updatedAt",
 			"rpmLimit", "tpmLimit", "concurrencyLimit", "tokenQuota", "queueTimeoutMs",
-			"quotaResetId", "contractExpiresAt")
+			"quotaResetId", "contractExpiresAt",
+			"costLimitMicros", "costPeriod", "costAlertPct", "costHardCutoff")
 	}
 
 	if out.ProxyPools, err = selectRows(tx,
@@ -212,8 +243,11 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 		normalizeBool(row, "isActive")
 	}
 
+	// The note rides with the row: it is editable metadata the operator keeps
+	// alongside the name (#2626), and a backup that dropped it would silently
+	// strip the annotation on restore.
 	if out.APIKeys, err = selectRows(tx,
-		`SELECT id, key, name, machineId, isActive, createdAt,
+		`SELECT id, key, name, note, machineId, isActive, createdAt,
 		        rateLimitRPM, rateLimitTPM, rateLimitConcurrency, tokenQuota, queueTimeoutMs,
 		        maxConcurrent, allowedProviders,
 		        limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff
@@ -247,6 +281,14 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 		// one of them means a backup taken here restores unrestricted there.
 		row["allowedModels"] = models
 		row["access"] = accessShape(models)
+	}
+
+	// The group definitions ride with the keys section: a restore that kept
+	// `group:beta` references while dropping the beta row would fail every
+	// such key closed.
+	if out.ModelGroups, err = selectRows(tx,
+		`SELECT name, models, created_at, updated_at FROM model_access_groups ORDER BY name`); err != nil {
+		return nil, err
 	}
 
 	if out.Combos, err = selectRows(tx,
@@ -290,14 +332,31 @@ func getSettingsRawTx(ctx context.Context, tx *sql.Tx) (map[string]any, error) {
 	return raw, nil
 }
 
+var errSafetySnapshot = errors.New("write safety snapshot")
+
 // importDatabase wipes the dashboard tables and restores a backup payload,
-// matching Next's importDb transaction.
+// matching Next's importDb transaction. A scoped payload (scope from the
+// backup file) wipes and restores only its sections; an unscoped one keeps
+// the full wipe every section of the database expects.
 //
 // A dry run walks the identical transaction and rolls it back, so the report
 // describes what a real import would do without writing anything. Rolling back
 // is what makes that true: every statement runs, so a payload that would fail
 // halfway fails here too instead of looking clean.
-func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[string]any, dryRun bool) (map[string]any, error) {
+func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[string]any, scope backupScope, dryRun bool) (map[string]any, error) {
+	if !dryRun {
+		// Keep concurrent restores from snapshotting the same pre-import state.
+		snapshotMu.Lock()
+		defer snapshotMu.Unlock()
+		// Every import first takes a safety snapshot: the restore wipes the
+		// dashboard tables, so a payload that turns out wrong must leave the
+		// pre-import state recoverable (9router-pro pro.3/pro.5). Refusing
+		// beats importing without one — an unwritable snapshots directory
+		// means an unwritable backup strategy.
+		if _, err := h.writeSnapshotLocked(ctx, snapshotPrefixSafety, safetySnapshotKeep); err != nil {
+			return nil, fmt.Errorf("%w: %w", errSafetySnapshot, err)
+		}
+	}
 	rawDB := h.Repo.RawDB()
 	tx, err := rawDB.BeginTx(ctx, nil)
 	if err != nil {
@@ -313,25 +372,24 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		return nil, err
 	}
 
-	wipes := []string{
-		`DELETE FROM settings`,
-		`DELETE FROM providerConnections`,
-		`DELETE FROM providerNodes`,
-		`DELETE FROM proxyPools`,
-		`DELETE FROM apiKeys`,
-		// Without this the access rows outlive their key and accumulate as
-		// orphans after every import.
-		`DELETE FROM api_key_model_access`,
-		`DELETE FROM combos`,
-		`DELETE FROM kv WHERE scope IN ('modelAliases', 'customModels', 'mitmAlias', 'pricing')`,
+	// A scoped apiKeys backup that predates groups carries no `modelGroups`
+	// key: it describes nothing about that table, so the restore leaves the
+	// target's groups exactly as it found them instead of wiping them. A
+	// payload that carries the key (even empty) declares the groups state and
+	// gets the wipe.
+	wipes := importWipes(scope)
+	if _, hasGroups := payload["modelGroups"]; !hasGroups {
+		wipes = slices.DeleteFunc(wipes, func(w importWipe) bool {
+			return strings.Contains(w.stmt, "model_access_groups")
+		})
 	}
-	for _, stmt := range wipes {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+	for _, wipe := range wipes {
+		if _, err := tx.ExecContext(ctx, wipe.stmt, wipe.args...); err != nil {
 			return nil, err
 		}
 	}
 
-	if settings, ok := payload["settings"].(map[string]any); ok && len(settings) > 0 {
+	if settings, ok := payload["settings"].(map[string]any); ok && (len(settings) > 0 || len(scope.Sections) > 0) {
 		restored := make(map[string]any, len(settings)+len(liveSecrets))
 		for k, v := range settings {
 			restored[k] = v
@@ -356,6 +414,16 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		}
 	}
 
+	// After the scoped delete, a conflicting ID may belong to a different
+	// provider. A plain insert rejects it and rolls the entire restore back.
+	insertConnection := `INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+	if len(scope.Providers) == 0 {
+		insertConnection += ` ON CONFLICT(id) DO UPDATE SET
+			 provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email,
+			 priority=excluded.priority, isActive=excluded.isActive, data=excluded.data,
+			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`
+	}
 	connections, _ := payload["providerConnections"].([]any)
 	for _, item := range connections {
 		c, ok := item.(map[string]any)
@@ -363,12 +431,7 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			continue
 		}
 		data := restData(c, "id", "provider", "authType", "name", "email", "priority", "isActive", "createdAt", "updatedAt")
-		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO providerConnections(id, provider, authType, name, email, priority, isActive, data, createdAt, updatedAt)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
-			 provider=excluded.provider, authType=excluded.authType, name=excluded.name, email=excluded.email,
-			 priority=excluded.priority, isActive=excluded.isActive, data=excluded.data,
-			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt`,
+		if _, err := tx.ExecContext(ctx, insertConnection,
 			c["id"], c["provider"], stringDefault(c["authType"], "oauth"), stringDefault(c["name"], nil),
 			stringDefault(c["email"], nil), c["priority"], boolValue(c["isActive"]), data,
 			stringDefault(c["createdAt"], nowISO()), stringDefault(c["updatedAt"], nowISO()),
@@ -391,24 +454,29 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 		// charge the node for tokens it had already been forgiven.
 		data := restData(n, "id", "type", "name", "createdAt", "updatedAt",
 			"rpmLimit", "tpmLimit", "concurrencyLimit", "tokenQuota", "queueTimeoutMs",
-			"quotaResetId", "contractExpiresAt")
+			"quotaResetId", "contractExpiresAt",
+			"costLimitMicros", "costPeriod", "costAlertPct", "costHardCutoff")
 		if _, err := tx.ExecContext(ctx,
 			`INSERT INTO providerNodes(id, type, name, data, createdAt, updatedAt,
 			        rpmLimit, tpmLimit, concurrencyLimit, tokenQuota, queueTimeoutMs, quotaResetId,
-			        contractExpiresAt)
-			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			        contractExpiresAt, costLimitMicros, costPeriod, costAlertPct, costHardCutoff)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT(id) DO UPDATE SET type=excluded.type, name=excluded.name, data=excluded.data,
 			 createdAt=excluded.createdAt, updatedAt=excluded.updatedAt,
 			 rpmLimit=excluded.rpmLimit, tpmLimit=excluded.tpmLimit,
 			 concurrencyLimit=excluded.concurrencyLimit, tokenQuota=excluded.tokenQuota,
 			 queueTimeoutMs=excluded.queueTimeoutMs, quotaResetId=excluded.quotaResetId,
-			 contractExpiresAt=excluded.contractExpiresAt`,
+			 contractExpiresAt=excluded.contractExpiresAt,
+			 costLimitMicros=excluded.costLimitMicros, costPeriod=excluded.costPeriod,
+			 costAlertPct=excluded.costAlertPct, costHardCutoff=excluded.costHardCutoff`,
 			n["id"], stringDefault(n["type"], nil), stringDefault(n["name"], nil), data,
 			stringDefault(n["createdAt"], nowISO()), stringDefault(n["updatedAt"], nowISO()),
 			intDefault(n["rpmLimit"], 0), intDefault(n["tpmLimit"], 0),
 			intDefault(n["concurrencyLimit"], 0), intDefault(n["tokenQuota"], 0),
 			intDefault(n["queueTimeoutMs"], 0), intDefault(n["quotaResetId"], 0),
 			stringDefault(n["contractExpiresAt"], ""),
+			int64(intDefault(n["costLimitMicros"], 0)), stringDefault(n["costPeriod"], ""),
+			intDefault(n["costAlertPct"], 0), boolToInt(n["costHardCutoff"]),
 		); err != nil {
 			return nil, err
 		}
@@ -453,20 +521,20 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			allowedProviders = ap
 		}
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO apiKeys(id, key, name, machineId, isActive, createdAt,
-		        rateLimitRPM, rateLimitTPM, rateLimitConcurrency, tokenQuota, queueTimeoutMs,
-		        maxConcurrent, allowedProviders,
-		        limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff)
-		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		 ON CONFLICT(id) DO UPDATE SET
-		 key=excluded.key, name=excluded.name, machineId=excluded.machineId, isActive=excluded.isActive,
-		 createdAt=excluded.createdAt, rateLimitRPM=excluded.rateLimitRPM, rateLimitTPM=excluded.rateLimitTPM,
-		 rateLimitConcurrency=excluded.rateLimitConcurrency, tokenQuota=excluded.tokenQuota,
-		 queueTimeoutMs=excluded.queueTimeoutMs, maxConcurrent=excluded.maxConcurrent,
-		 allowedProviders=excluded.allowedProviders, limitMicros=excluded.limitMicros,
-		 limitTokens=excluded.limitTokens, budgetPeriod=excluded.budgetPeriod,
-		 alertPct=excluded.alertPct, hardCutoff=excluded.hardCutoff`,
-			k["id"], k["key"], stringDefault(k["name"], nil), stringDefault(k["machineId"], nil),
+			`INSERT INTO apiKeys(id, key, name, note, machineId, isActive, createdAt,
+			        rateLimitRPM, rateLimitTPM, rateLimitConcurrency, tokenQuota, queueTimeoutMs,
+			        maxConcurrent, allowedProviders,
+			        limitMicros, limitTokens, budgetPeriod, alertPct, hardCutoff)
+			 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+			 key=excluded.key, name=excluded.name, note=excluded.note, machineId=excluded.machineId, isActive=excluded.isActive,
+			 createdAt=excluded.createdAt, rateLimitRPM=excluded.rateLimitRPM, rateLimitTPM=excluded.rateLimitTPM,
+			 rateLimitConcurrency=excluded.rateLimitConcurrency, tokenQuota=excluded.tokenQuota,
+			 queueTimeoutMs=excluded.queueTimeoutMs, maxConcurrent=excluded.maxConcurrent,
+			 allowedProviders=excluded.allowedProviders, limitMicros=excluded.limitMicros,
+			 limitTokens=excluded.limitTokens, budgetPeriod=excluded.budgetPeriod,
+			 alertPct=excluded.alertPct, hardCutoff=excluded.hardCutoff`,
+			k["id"], k["key"], stringDefault(k["name"], nil), stringDefault(k["note"], nil), stringDefault(k["machineId"], nil),
 			boolValue(k["isActive"]), stringDefault(k["createdAt"], nowISO()),
 			// A restored key must come back with the limits it had: a backup
 			// that silently lifted every rate limit and token quota would turn
@@ -494,6 +562,28 @@ func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[strin
 			); err != nil {
 				return nil, err
 			}
+		}
+	}
+
+	// Group definitions restore beside the keys that reference them; a
+	// payload that predates groups simply carries no rows, and the wipe above
+	// then correctly leaves the target with none.
+	groups, _ := payload["modelGroups"].([]any)
+	for _, item := range groups {
+		g, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := g["name"].(string)
+		if name == "" {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO model_access_groups(name, models, created_at, updated_at) VALUES(?, ?, ?, ?)
+			 ON CONFLICT(name) DO UPDATE SET models=excluded.models, updated_at=excluded.updated_at`,
+			name, stringDefault(g["models"], ""), stringDefault(g["createdAt"], nowISO()), stringDefault(g["updatedAt"], nowISO()),
+		); err != nil {
+			return nil, err
 		}
 	}
 

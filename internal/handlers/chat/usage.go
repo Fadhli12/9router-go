@@ -2,22 +2,37 @@ package chat
 
 import (
 	"context"
+	crand "crypto/rand"
+	"encoding/hex"
 	json "encoding/json/v2"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"time"
 
+	"9router/proxy/internal/budget"
 	"9router/proxy/internal/constants"
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/detection"
+	"9router/proxy/internal/handlerutil"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/middleware"
 	"9router/proxy/internal/observ"
 	"9router/proxy/internal/pricing"
 	"9router/proxy/internal/translator"
 	"9router/proxy/internal/usagetracker"
+	"9router/proxy/internal/webhook"
 )
+
+// reqIDNonce returns 8 hex characters from crypto/rand. crypto/rand.Read never
+// fails on the platforms this binary targets (Go 1.24+ guarantee), and a call
+// that could not read would rather repeat a suffix than fail usage logging.
+func reqIDNonce() string {
+	var b [4]byte
+	_, _ = crand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
 
 // shouldLogRequestDetail reports whether a request detail row may be written.
 // The settings row is the request's own holder, so the check costs no read of
@@ -74,6 +89,7 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	if usage == nil {
 		usage = &translator.OpenAIUsage{}
 	}
+	omit := logOmissionFromContext(ctx)
 
 	var ttftMs int64
 	var respContent string
@@ -164,6 +180,10 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil {
 		clientKey = maskAPIKey(caller.Key)
 	}
+	// Per-request spam capture (#2661): the capture middleware stamped the
+	// real client IP on the request; the row rides the bundle's transaction,
+	// so the ledger and the ranking always agree.
+	bundleSpam := spamCaptureFromContext(ctx, clientKey, "success", http.StatusOK)
 	// The three persistence units below leave the response goroutine: the row,
 	// the detail payload and the daily aggregate are booked by the usage
 	// writer in the order they are enqueued here. Everything the client or the
@@ -186,6 +206,33 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		PromptTokens: usagePrompt, CompletionTkns: usageCompletion,
 		Cost: cost, Status: "success", TotalTokens: usageTotal,
 		Meta: metaJSON, TokensJSON: tokensJSON, ClientKey: clientKey,
+		// #2716: the tags the budget gate measured this request under, so the
+		// next one reads its spend from the rows its own turns wrote.
+		Tags: tagLedgerAttribution(ctx),
+		// #2712: the client's per-run cost tag, stored verbatim on the row
+		// so GET /api/usage/by-run returns this call under its run.
+		SessionTag: handlerutil.GetRunTag(ctx),
+		// #2661: the capture row built above, written inside the same tx.
+		Spam: bundleSpam,
+	}
+	// The agent-session aggregate (#2710): the session identity rides the ctx
+	// the chat handlers built, and the counters upsert inside the bundle's
+	// transaction, so they always move with the usage row.
+	bundle.Session = &db.AgentSessionUpsert{
+		ClientKey:       clientKey,
+		ClientSessionID: handlerutil.GetSessionID(ctx),
+		Provider:        info.Provider,
+		Model:           info.Model,
+		ConnectionID:    info.ConnectionID,
+		Cost:            cost,
+		Success:         true,
+		Tokens: db.AgentSessionTokens{
+			Input:         int64(usage.PromptTokens),
+			Output:        int64(usage.CompletionTokens),
+			CacheRead:     int64(cachedTokens),
+			CacheCreation: int64(cacheCreationTokens),
+			Reasoning:     int64(usage.ReasoningTokens()),
+		},
 	}
 
 	// Prometheus mirrors the row that was just inserted: a request is counted
@@ -198,8 +245,50 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		cost*1_000_000, ttftMs,
 	)
 
+	// Session budget attribution (#2721): the served turn's settled cost
+	// lands on the session's process-local counter — the measured number the
+	// gate read — while the hold released at turn end kept the in-flight
+	// window honest. A turn the pricing table cannot price contributes
+	// nothing, the same zero the ledger row records.
+	if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil && caller.MaxBudgetPerSession > 0 {
+		if sessionID := handlerutil.GetSessionID(ctx); sessionID != "" {
+			budget.ChargeSession(caller.Key, sessionID, int64(math.Round(cost*1_000_000)))
+		}
+	}
+
+	// Request-completion webhook (issue #2665): aggregates only, fired
+	// fire-and-forget. The caller key travels in its masked form and the
+	// emitter's masker may replace it with "[masked]" unless the operator
+	// opted out. The settings row is this request's own holder, so the gate
+	// costs no read of its own.
+	if s := h.settingsForRequest(ctx); s != nil && s.WebhookEnabled && s.WebhookEvents.Usage {
+		callerID := ""
+		if caller := middleware.AuthenticatedApiKeyFromContext(ctx); caller != nil {
+			callerID = caller.ID
+		}
+		webhook.Notify("usage", map[string]any{
+			"event":            "usage",
+			"name":             "request_completed",
+			"provider":         info.Provider,
+			"model":            info.Model,
+			"endpoint":         info.Endpoint,
+			"apiKeyId":         callerID,
+			"apiKey":           clientKey,
+			"promptTokens":     usage.PromptTokens,
+			"completionTokens": usage.CompletionTokens,
+			"totalTokens":      totalTokens,
+			"costMicros":       cost * 1_000_000,
+			"latencyMs":        latencyMs,
+			"status":           "success",
+		})
+	}
+
 	now := time.Now().UTC()
-	reqID := fmt.Sprintf("%d-%s", now.UnixMilli(), info.Model)
+	// The crypto/rand suffix keeps concurrent turns to one model (the normal
+	// agent-loop pattern) off the same id: UnixMilli+model collided, and the
+	// requestDetails insert is ON CONFLICT(id) DO NOTHING, so the loser's row
+	// was silently dropped (#2826).
+	reqID := fmt.Sprintf("%d-%s-%s", now.UnixMilli(), info.Model, reqIDNonce())
 
 	if h.Repo != nil && (info.SavedTokens > 0 || info.OriginalInputTokens > 0) {
 		mode := resolveCompressionMode(h.TokenSaver)
@@ -223,6 +312,7 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 			ActualCacheReadTokens:  cachedTokens,
 			ActualCacheWriteTokens: cacheCreationTokens,
 			SkipReason:             skipReason,
+			RTKCategoryCounts:      info.RTKCategoryCounts,
 		}
 		compressionRepo := h.Repo
 		enqueueUsageWrite(func() {
@@ -233,8 +323,15 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 	_ = json.Unmarshal(requestBody, &openaiReq)
 	tools := detection.ExtractToolCallsFromOpenAIMessages(openaiReq.Messages)
 	findings := detection.DetectLoops(tools, "")
+	// A body the caller asked to omit is never captured into the row — the
+	// extraction is skipped, not run and redacted. The response capture above
+	// stays: deriveUsageEvidence reads it for the accounting metadata the
+	// usageHistory row stores, and only the detail row's body field drops it.
+	var reqMsgs []loggedMessage
+	if !omit.omitRequest {
+		reqMsgs = extractMessagesForLogging(openaiReq.Messages)
+	}
 	var loopWarning string
-	reqMsgs := extractMessagesForLogging(openaiReq.Messages)
 
 	// The five base keys are always stored, zero included; the rest stay zero
 	// unless the upstream or the compressor reported them, which the omitzero
@@ -283,6 +380,16 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		Response:       requestDetailResponse{Content: collapseOversizedDataURLForLog(respContent)},
 	}
 	row.Request.Messages = reqMsgs
+	// The header may only narrow the operator's mode — shouldLogRequestDetail
+	// still decides whether this row exists — so the row keeps its accounting
+	// fields and each omitted body is replaced by the marker the dashboard's
+	// payload view shows.
+	if omit.omitRequest {
+		row.Request.Messages = []loggedMessage{{Content: omitMarker}}
+	}
+	if omit.omitResponse {
+		row.Response.Content = omitMarker
+	}
 	if len(findings) > 0 {
 		row.Anomalies = findings
 		loopWarning = findings[0].Message
@@ -291,12 +398,17 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		if attempts := rec.Snapshot(); len(attempts) > 0 {
 			row.Attempts = attempts
 		}
+		if decision := rec.RouteDecision(info, "success", http.StatusOK, latencyMs); len(decision) > 0 {
+			row.Decision = decision
+		}
 	}
 	// The settings read decides the row's fate: the mask runs only when a row
 	// will actually be written, so "off"/"errors_only" on a success pays no
-	// scan for a payload that is never stored. The row goes to disk, so a
-	// credential the client pasted is masked out of it before the write.
-	logDetail := h.shouldLogRequestDetail(ctx, false)
+	// scan for a payload that is never stored. Tail sampling narrows the same
+	// decision on a success: a fast trace survives only by the sample rate.
+	// The row goes to disk, so a credential the client pasted is masked out
+	// of it before the write.
+	logDetail := h.shouldLogRequestDetail(ctx, false) && h.keepSampledTrace(ctx, latencyMs)
 	reqData, err := json.Marshal(row)
 	if err != nil {
 		log.Error("usage", "marshal request detail failed", "error", err)
@@ -344,5 +456,6 @@ func (h *ChatHandler) logUsage(ctx context.Context, info *UsageLogInfo, usage *t
 		CachedTokens:     cachedTokens,
 		Status:           "ok",
 		LoopWarning:      loopWarning,
+		RequestID:        reqID,
 	}, h.Repo)
 }

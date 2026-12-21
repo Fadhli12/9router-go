@@ -12,6 +12,9 @@ func RegisterAll() {
 	Register("agnes", func() Executor { return ForwardOpenAI })
 	Register("deepseek", func() Executor { return ForwardOpenAI })
 	Register("sumopod", func() Executor { return ForwardOpenAI })
+	Register("totu-ai", func() Executor { return ForwardOpenAI })
+	Register("nodecode", func() Executor { return ForwardOpenAI })
+	Register("atlara", func() Executor { return ForwardOpenAI })
 	Register("orcarouter", func() Executor { return ForwardOpenAI })
 	Register("helbi", func() Executor { return ForwardOpenAI })
 	Register("deeprelay", func() Executor { return ForwardOpenAI })
@@ -49,6 +52,11 @@ func RegisterAll() {
 	Register("byteplus", func() Executor { return ForwardOpenAI })
 	Register("codebuddy-cn", func() Executor { return ForwardCodebuddyCNWithTelemetry })
 	Register("codebuddy-intl", func() Executor { return ForwardCodebuddyCN })
+	// WorkBuddy (Tencent) — OpenAI-compatible gateway that rejects agent-client
+	// identities and replay turn shapes, so it needs the body repairs and the
+	// derived attribution headers before the standard forward (upstream
+	// decolua/9router 91c02d64).
+	Register("workbuddy", func() Executor { return ForwardWorkBuddy })
 	Register("gitlab", func() Executor { return ForwardOpenAI })
 	Register("glm-cn", func() Executor { return ForwardZai })
 	Register("glm", func() Executor { return ForwardZai })
@@ -64,6 +72,11 @@ func RegisterAll() {
 	Register("claude", func() Executor { return ForwardOpenAI })
 	Register("perplexity-agent", func() Executor { return ForwardCodex })
 	Register("codex", func() Executor { return ForwardCodex })
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC) plan-usage traffic on the
+	// public Responses API. Its own executor, not ForwardCodex: different
+	// endpoint, different quota, and the plan-scope gate plus the preview
+	// request shape have no Codex counterpart (upstream decolua/9router 91c02d64).
+	Register("chatgpt", func() Executor { return ForwardChatGptPlan })
 	Register("grok-cli", func() Executor { return ForwardGrokCLI })
 	Register("iflow", func() Executor { return ForwardIflow })
 	Register("kimchi", func() Executor { return ForwardKimchi })
@@ -88,6 +101,9 @@ func RegisterAll() {
 	Register("bedrock-xai", func() Executor { return ForwardBedrock })
 	Register("azure", func() Executor { return ForwardAzure })
 	Register("commandcode", func() Executor { return ForwardCommandcode })
+	// Command Code Go: the OAuth sign-in's API key on the CLI's own
+	// /v1/generate lane with the 1.96.2 identity headers.
+	Register("commandcode-go", func() Executor { return ForwardCommandCodeGo })
 	// The documented Provider API surface: three lanes on one bearer, the lane
 	// chosen per model from the live catalogue's supported_endpoints.
 	Register("commandcode-goat", func() Executor { return ForwardCommandcodeGoat })
@@ -134,6 +150,11 @@ func RegisterAll() {
 	Register("tokenrouter", func() Executor { return ForwardOpenAI })
 	Register("trae", func() Executor { return ForwardTrae })
 	Register("windsurf", func() Executor { return ForwardWindsurf })
+	// Cursor speaks Connect RPC (protobuf frames over HTTP/2) on both the
+	// ChatService and AgentService endpoints, with a checksum-bound
+	// session: the shared passthrough cannot express the wire shape, the
+	// headers, or the session refresh.
+	Register("cursor", func() Executor { return ForwardCursor })
 	Register("zed", func() Executor { return ForwardZed })
 	Register("minimax-code", func() Executor { return ForwardMinimaxCode })
 	Register("minimax-code-global", func() Executor { return ForwardMinimaxCode })
@@ -143,5 +164,9 @@ func RegisterAll() {
 	// control key at amr-api.open-design.ai). Its own executor so 401/403/429
 	// reach the client as real statuses instead of being written as 200.
 	Register("opendesign", func() Executor { return ForwardOpenDesign })
+	// Google AI Ultra plan: the per-user-quota Interactions endpoint. It is
+	// gemini-native in (the shared OpenAI→Gemini translation runs first) and
+	// speaks the Interactions wire, so the passthrough cannot serve it.
+	Register("google-ai-plan", func() Executor { return ForwardGoogleAiPlan })
 	Register("openadapter", func() Executor { return ForwardOpenAI })
 }

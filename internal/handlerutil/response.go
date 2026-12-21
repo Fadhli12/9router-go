@@ -215,6 +215,7 @@ func GetString(m map[string]any, key string) string {
 
 // SessionHeaderKeys defines the client request header keys that carry session IDs in priority order.
 var SessionHeaderKeys = []string{
+	"commandcode-session-id",
 	"x-claude-code-session-id",
 	"x-session-id",
 	"session-id",
@@ -223,6 +224,8 @@ var SessionHeaderKeys = []string{
 	"x-opencode-session",
 	"x-opencode-session-id",
 	"x-session-affinity",
+	"x-deepseek-harness-session-id",
+	"agent-session-id",
 }
 
 // ExtractSessionID extracts the session identifier from incoming HTTP request headers.
@@ -254,6 +257,34 @@ func GetSessionID(ctx context.Context) string {
 		return ""
 	}
 	if val, ok := ctx.Value(sessionIDKey{}).(string); ok {
+		return val
+	}
+	return ""
+}
+
+// RunTagHeader is the client header carrying a per-run cost tag (#2712,
+// OmniRoute's x-omniroute-session-id). It is a different dimension from the
+// session id above: a run tag names one billable agent run (<lane>/<run-id>),
+// so it is stored verbatim as usageHistory.sessionTag and never folded into
+// the agent-session identity.
+const RunTagHeader = "x-omniroute-session-id"
+
+type runTagKey struct{}
+
+// WithRunTag returns a context carrying the request's run tag.
+func WithRunTag(ctx context.Context, runTag string) context.Context {
+	if runTag == "" || ctx == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, runTagKey{}, runTag)
+}
+
+// GetRunTag retrieves the request's run tag from the context if present.
+func GetRunTag(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if val, ok := ctx.Value(runTagKey{}).(string); ok {
 		return val
 	}
 	return ""

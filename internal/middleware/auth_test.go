@@ -5,11 +5,15 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/samber/lo"
+
 	"9router/proxy/internal/db"
 	"9router/proxy/internal/dbtest"
+	"9router/proxy/internal/models"
 )
 
 func setupTestDB(t *testing.T) (*sql.DB, func()) {
@@ -306,6 +310,7 @@ func TestRequireApiKeyMiddleware_ConcurrencyLimit(t *testing.T) {
 	repo := db.NewRepo(database)
 	handlerStarted := make(chan struct{})
 	blockHandler := make(chan struct{})
+	requestDone := make(chan struct{})
 
 	testHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		close(handlerStarted)
@@ -317,6 +322,7 @@ func TestRequireApiKeyMiddleware_ConcurrencyLimit(t *testing.T) {
 
 	// First request acquires the slot and stays in-flight
 	go func() {
+		defer close(requestDone)
 		req := httptest.NewRequest("GET", "/v1/chat/completions", nil)
 		req.Header.Set("Authorization", "Bearer sk-conc-test-key")
 		rec := httptest.NewRecorder()
@@ -331,13 +337,13 @@ func TestRequireApiKeyMiddleware_ConcurrencyLimit(t *testing.T) {
 	rec2 := httptest.NewRecorder()
 	gate.ServeHTTP(rec2, req2)
 
+	// Release first request and wait until the middleware released its slot.
+	close(blockHandler)
+	<-requestDone
+
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Fatalf("expected HTTP 429 Too Many Requests, got %d (body: %s)", rec2.Code, rec2.Body.String())
 	}
-
-	// Release first request
-	close(blockHandler)
-	time.Sleep(10 * time.Millisecond)
 
 	// Third request should now succeed
 	testHandlerDone := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -351,5 +357,63 @@ func TestRequireApiKeyMiddleware_ConcurrencyLimit(t *testing.T) {
 
 	if rec3.Code != http.StatusOK {
 		t.Fatalf("expected HTTP 200 OK after slot released, got %d", rec3.Code)
+	}
+}
+
+func TestIsApiKeyExpired(t *testing.T) {
+	tests := []struct {
+		name      string
+		expiresAt *string
+		want      bool
+	}{
+		{"nil means no expiry", nil, false},
+		{"empty means no expiry", lo.ToPtr(""), false},
+		{"valid past RFC3339 timestamp is expired", lo.ToPtr("2020-01-01T00:00:00Z"), true},
+		{"valid future RFC3339 timestamp is not expired", lo.ToPtr("2099-01-01T00:00:00Z"), false},
+		{"unparseable value fails closed", lo.ToPtr("2026-13-45 99:99"), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			key := &models.APIKey{ExpiresAt: tt.expiresAt}
+			if got := isApiKeyExpired(key, time.Now()); got != tt.want {
+				t.Errorf("isApiKeyExpired(expiresAt=%q) = %v, want %v", lo.FromPtr(tt.expiresAt), got, tt.want)
+			}
+		})
+	}
+}
+
+func TestRequireApiKeyRejectsUnparseableExpiry(t *testing.T) {
+	database, cleanup := setupTestDB(t)
+	defer cleanup()
+
+	if _, err := database.Exec(`INSERT INTO apiKeys (id, key, name, machineId, isActive, expiresAt, createdAt)
+		VALUES ('3', 'garbage-expiry-token', 'Garbage Expiry', 'mac-3', 1, '2026-13-45 99:99', '2026-07-18T00:00:00Z')`); err != nil {
+		t.Fatalf("failed to seed key with garbage expiresAt: %v", err)
+	}
+
+	middleware := RequireApiKey(db.NewRepo(database))
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	// Sanity: a normal key still authenticates, so the rejection below is
+	// attributable to the expiry field and not to the fixture.
+	req := httptest.NewRequest("GET", "http://example.com/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer valid-token")
+	rec := httptest.NewRecorder()
+	middleware(next).ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid-token sanity check: status = %d, want 200", rec.Code)
+	}
+
+	req = httptest.NewRequest("GET", "http://example.com/v1/chat/completions", nil)
+	req.Header.Set("Authorization", "Bearer garbage-expiry-token")
+	rec = httptest.NewRecorder()
+	middleware(next).ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("key with unparseable expiresAt: status = %d, want 401", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), "API key expired") {
+		t.Fatalf("body = %q, want expiry message", rec.Body.String())
 	}
 }

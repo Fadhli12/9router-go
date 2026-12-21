@@ -134,11 +134,14 @@ func buildPlan(models []string, rules []Rule, candidates []Candidate) (*plan, er
 		}
 		// The cap keeps the models that already occupy the combo first, then
 		// fills the remaining slots in the order the gateway would try them.
-		// Sorting alphabetically instead made the cut arbitrary: a member the
-		// operator had deliberately ordered could be dropped in favour of a
-		// later one, and which one survived depended on the spelling of the id
-		// rather than on the fallback order the combo exists to express.
-		sort.Strings(desired)
+		// The auto-picked order ranks by the synced model-intelligence score
+		// (issue #2678) when any candidate carries one — the chain leads with
+		// the models the leaderboard measured best — and falls back to the
+		// alphabetical order (which made the cut arbitrary but at least
+		// stable) when no score exists. Unscored candidates rank after
+		// scored ones rather than as zero, so an empty intelligence table
+		// reads exactly as the alphabetical behavior did.
+		sortAutoPicked(desired, candidates)
 		capped := false
 		if r.MaxMembers > 0 && len(desired) > r.MaxMembers {
 			kept := make([]string, 0, r.MaxMembers)
@@ -222,6 +225,43 @@ type compiled struct {
 	re   *regexp.Regexp
 }
 
+// sortAutoPicked orders the members a rule matched. With any scored
+// candidate present the order is: scored members by score descending, then
+// unscored members alphabetically; with none, plain alphabetical — the
+// pre-intelligence behavior, byte for byte. Ties inside a group keep the
+// alphabetical order, so the cut under MaxMembers stays deterministic.
+func sortAutoPicked(ids []string, candidates []Candidate) {
+	scored := false
+	scores := make(map[string]float64, len(candidates))
+	for _, cand := range candidates {
+		if cand.Scored {
+			scores[cand.ID] = cand.Score
+			scored = true
+		}
+	}
+	if !scored {
+		sort.Strings(ids)
+		return
+	}
+	slices.SortStableFunc(ids, func(a, b string) int {
+		sa, aOk := scores[a]
+		sb, bOk := scores[b]
+		if aOk != bOk {
+			if aOk {
+				return -1
+			}
+			return 1
+		}
+		if aOk && sa != sb {
+			if sa > sb {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+}
+
 func compileAll(rules []Rule) ([]compiled, error) {
 	out := make([]compiled, 0, len(rules))
 	for _, r := range rules {
@@ -278,6 +318,31 @@ func (c compiled) matches(cand Candidate) bool {
 // not otherwise express — "every provider except this one" needed one include
 // rule per provider before this. The negation is per segment, so it narrows
 // the pattern rather than replacing it: a pattern that is nothing but
+// negations matches nothing, because there is no positive term left to select
+// with.
+//
+// This is the semantics of providers.MatchAllowPattern (upstream parity with
+// decolua/9router keyAccess.js, #365). It lives here rather than there because
+// the commit this branch was cut from predates that function: the providers
+// package only ships the segment-local MatchModelPattern, whose single `*`
+// cannot cross a `/` and therefore cannot express "kenari/deepseek*". The two
+// must never diverge — a pattern an operator writes here has to mean what the
+// same pattern means in a per-key allowlist — so once providers ships the
+// allowlist matcher this body becomes a delegation to it.
+//
+// MatchGlob is the exported face of matchGlob: the same pattern semantics
+// for callers outside this package that must read the same patterns the same
+// way — a per-model budget entry and a combo rule naming the same model must
+// agree on whether it matches (issue #2718).
+func MatchGlob(pattern, modelID string) bool {
+	return matchGlob(pattern, modelID)
+}
+
+// matchGlob reports whether modelID matches pattern. A literal pattern is a
+// case-insensitive equality; `*` splits the pattern into segments that must
+// all appear in order, and a segment opening with `!` negates — it must NOT
+// appear in the target. The negation tests the pattern rather than replacing
+// it: a pattern that is nothing but
 // negations matches nothing, because there is no positive term left to select
 // with.
 //

@@ -104,6 +104,9 @@ var patternThinking = []thinkingPattern{
 	// thinking cannot be disabled. Upstream carries the same override
 	// (thinkingLevels.js:44).
 	{Pattern: "*gemini*argon*", Levels: []string{"low", "medium", "high"}},
+	// Gemini Helium: LOW/MEDIUM/HIGH/XHIGH — successor to Hydrogen and on the
+	// same gemini-level wire. Thinking cannot be disabled.
+	{Pattern: "*gemini*helium*", Levels: []string{"low", "medium", "high", "xhigh"}},
 	// Gemini 4 Hydrogen: LOW/MEDIUM/HIGH/XHIGH — adds an xhigh tier above Argon.
 	// Thinking cannot be disabled, so "none" is stripped by CanDisableThinking.
 	{Pattern: "*gemini*hydrogen*", Levels: []string{"low", "medium", "high", "xhigh"}},
@@ -139,6 +142,12 @@ var patternThinking = []thinkingPattern{
 	// mimo-v2.5-pro on opencode-go rejects reasoning_effort "max" (probed live);
 	// v2.5 accepts it.
 	{Pattern: "*mimo*v2.5-pro*", Levels: []string{"none", "low", "medium", "high", "xhigh"}},
+	// Command Code (Provider API): deepseek-v4.1-flash* supports none/low/high/max
+	// (omitting medium/xhigh), while deepseek-v4-pro / v4-flash take none/high/max.
+	{Provider: "commandcode-goat", Pattern: "*deepseek-v4.1-flash*", Levels: []string{"none", "low", "high", "max"}},
+	{Provider: "cmc-goat", Pattern: "*deepseek-v4.1-flash*", Levels: []string{"none", "low", "high", "max"}},
+	{Provider: "commandcode-goat", Pattern: "*deepseek-v4*", Levels: []string{"none", "high", "max"}},
+	{Provider: "cmc-goat", Pattern: "*deepseek-v4*", Levels: []string{"none", "high", "max"}},
 	// DeepSeek v4.* (Alibaba MaaS, probed live): effort low|medium|high|xhigh|max
 	// all 200 via output_config.effort; "none" is a 400 on the anthropic route
 	// (disable thinking instead). none kept for the picker = disable.
@@ -181,16 +190,13 @@ var patternThinking = []thinkingPattern{
 	// always thinks (no none) and offers the five efforts; M3 is switchable
 	// with none/high only. The M2.7 pair takes no pattern and falls through to
 	// the claude-adaptive set minus none, because canDisable is false.
-	// Provider-qualified and case-insensitive glob matching, so both the
-	// canonical id and the published alias resolve to the same set.
+	// Provider-qualified and case-insensitive glob matching; the published
+	// aliases (mmc/mmg) match these rows through the canonical-provider check
+	// in GetThinkingLevels, so no per-alias duplicates are needed.
 	{Provider: "minimax-code", Pattern: "MiniMax-M3.1*", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
 	{Provider: "minimax-code", Pattern: "MiniMax-M3", Levels: []string{"none", "high"}},
 	{Provider: "minimax-code-global", Pattern: "MiniMax-M3.1*", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
 	{Provider: "minimax-code-global", Pattern: "MiniMax-M3", Levels: []string{"none", "high"}},
-	{Provider: "mmc", Pattern: "MiniMax-M3.1*", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
-	{Provider: "mmc", Pattern: "MiniMax-M3", Levels: []string{"none", "high"}},
-	{Provider: "mmg", Pattern: "MiniMax-M3.1*", Levels: []string{"low", "medium", "high", "xhigh", "max"}},
-	{Provider: "mmg", Pattern: "MiniMax-M3", Levels: []string{"none", "high"}},
 }
 
 // codexModelThinkingLevels mirrors the per-model `thinkingLevels` field of the
@@ -245,7 +251,10 @@ func GetThinkingLevels(provider, model string) []string {
 			levels = levelBase
 		}
 		for _, entry := range patternThinking {
-			if entry.Provider != "" && entry.Provider != provider {
+			// Pattern rows are keyed by canonical provider id; a published
+			// alias ("mmc") matches its canonical rows ("minimax-code") so
+			// the alias lane resolves the same set.
+			if entry.Provider != "" && entry.Provider != provider && entry.Provider != ResolveAlias(provider) {
 				continue
 			}
 			if matchThinkingGlob(entry.Pattern, model) {

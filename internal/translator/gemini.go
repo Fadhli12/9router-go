@@ -199,8 +199,16 @@ type GeminiRequest struct {
 	SessionID string `json:"sessionId,omitempty"`
 	// Labels carries the native Antigravity identity (trajectory_id,
 	// last_step_index, used_claude, used_claude_conservative) the official
-	// client sends beside sessionId. Only populated on the Antigravity lane.
+	// client sends beside sessionId inside the generateContent request. Only
+	// populated on the Antigravity lane.
 	Labels map[string]string `json:"labels,omitempty"`
+}
+
+// GeminiPromptFeedback reports why a prompt was blocked before any candidate
+// was produced (SAFETY, RECITATION, ...). Both the non-stream response and the
+// SSE chunk carry it (issue #2940).
+type GeminiPromptFeedback struct {
+	BlockReason string `json:"blockReason,omitempty"`
 }
 
 // GeminiResponse is the Gemini API response body (non-stream).
@@ -209,7 +217,8 @@ type GeminiResponse struct {
 		Content      *GeminiContent `json:"content,omitempty"`
 		FinishReason string         `json:"finishReason,omitempty"`
 	} `json:"candidates"`
-	UsageMetadata *struct {
+	PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+	UsageMetadata  *struct {
 		PromptTokenCount        int `json:"promptTokenCount"`
 		CandidatesTokenCount    int `json:"candidatesTokenCount"`
 		CachedContentTokenCount int `json:"cachedContentTokenCount,omitempty"`
@@ -227,7 +236,8 @@ type GeminiStreamChunk struct {
 		FinishReason string         `json:"finishReason,omitempty"`
 		Index        int            `json:"index"`
 	} `json:"candidates"`
-	UsageMetadata *struct {
+	PromptFeedback *GeminiPromptFeedback `json:"promptFeedback,omitempty"`
+	UsageMetadata  *struct {
 		PromptTokenCount        int `json:"promptTokenCount"`
 		CandidatesTokenCount    int `json:"candidatesTokenCount"`
 		CachedContentTokenCount int `json:"cachedContentTokenCount,omitempty"`

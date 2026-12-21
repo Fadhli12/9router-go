@@ -104,7 +104,28 @@ func ensureSchemaSQLite(db *sql.DB) error {
 	if err := EnsureLedgerTables(db); err != nil {
 		return err
 	}
+	if err := EnsureTeamTables(db); err != nil {
+		return err
+	}
 	if err := EnsureThoughtSignatureTables(db); err != nil {
+		return err
+	}
+	if err := EnsureJobRegistryTables(db); err != nil {
+		return err
+	}
+	if err := EnsureAgentSessionTables(db); err != nil {
+		return err
+	}
+	if err := EnsureModelIntelligenceTables(db); err != nil {
+		return err
+	}
+	if err := EnsurePromptTemplateTables(db); err != nil {
+		return err
+	}
+	if err := EnsureAssessmentTables(db); err != nil {
+		return err
+	}
+	if err := EnsureTrustEventTables(db); err != nil {
 		return err
 	}
 	if err := EnsureAdditiveColumns(db); err != nil {
@@ -202,6 +223,103 @@ func EnsureKeiRouterTables(db *sql.DB) error {
 	return nil
 }
 
+// EnsureJobRegistryTables creates the Go-only tables backing the background
+// job registry (issue #2708). Exported for the same reason as
+// EnsureKeiRouterTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureJobRegistryTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("job registry tables: nil db")
+	}
+	for _, t := range jobRegistryTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureAssessmentTables creates the Go-only table backing the connection
+// assessment engine (issue #2683). Exported for the same reason as
+// EnsureJobRegistryTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureAssessmentTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("assessment tables: nil db")
+	}
+	for _, t := range assessmentTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureAgentSessionTables creates the Go-only table backing per-agent-session
+// usage aggregation (issue #2710). Exported for the same reason as
+// EnsureJobRegistryTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureAgentSessionTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("agent session tables: nil db")
+	}
+	for _, t := range agentSessionTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureTrustEventTables creates the Go-only table backing the trust inbox
+// (issue #2664). Exported for the same reason as EnsureJobRegistryTables: a
+// test fixture that builds only the upstream core schema still gets the shape
+// the runtime queries.
+func EnsureTrustEventTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("trust event tables: nil db")
+	}
+	for _, t := range trustEventTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureModelIntelligenceTables creates the Go-only table backing model
+// intelligence scores (issue #2678). Exported for the same reason as
+// EnsureAgentSessionTables: a test fixture that builds only the upstream core
+// schema still gets the shape the runtime queries.
+func EnsureModelIntelligenceTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("model intelligence tables: nil db")
+	}
+	for _, t := range modelIntelligenceTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// EnsureTeamTables creates the Go-only tables backing the teams feature
+// (issue #2676). Exported for the same reason as EnsureKeiRouterTables: a
+// test fixture that builds only the upstream core schema still gets the
+// shape the runtime queries.
+func EnsureTeamTables(db *sql.DB) error {
+	if db == nil {
+		return fmt.Errorf("team tables: nil db")
+	}
+	for _, t := range teamTables {
+		if err := ensureTable(db, t); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ensureTable is the SQLite + PG table-shape applier.
 func ensureTable(db *sql.DB, t tableDef) error {
 	defs := make([]string, 0, len(t.columns)+1)
 	for _, c := range t.columns {
@@ -218,6 +336,17 @@ func ensureTable(db *sql.DB, t tableDef) error {
 	for _, c := range t.columns {
 		if err := addColumnIfMissing(db, t.name, c[0], c[1]); err != nil {
 			return err
+		}
+	}
+	// An index may reference a Go-only additive column (idx_ak_lookup reads
+	// apiKeys.lookupHash), which the additive pass would only add after this
+	// loop — so a fresh or legacy bootstrap failed with "no such column".
+	// Ensure this table's additive columns before its indexes.
+	for _, c := range goOnlyColumns {
+		if c[0] == t.name {
+			if err := addColumnIfMissing(db, t.name, c[1], c[2]); err != nil {
+				return err
+			}
 		}
 	}
 	for _, idx := range t.indexes {

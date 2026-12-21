@@ -77,17 +77,31 @@ func budgetCheck(w http.ResponseWriter, r *http.Request, apiKey *models.APIKey, 
 		state.BudgetSpend = d.Spend
 		state.BudgetKnown = true
 	}
+	// Trust-inbox producer (issue #2664): the bell needs the pressure state
+	// whatever the gate does with this request, so it mirrors the decision
+	// before the refuse short-circuit below.
+	recordQuotaTrustEvents(reader.budgetReader(), apiKey, d)
 	if d.Alerting && !d.Refuse {
 		w.Header().Set("X-Budget-Status", "approaching")
+		notifyBudgetWebhook(apiKey, limits, "budget_approaching", d)
 	}
 	if !d.Refuse {
 		return false
 	}
 	log.Warn("rate limit", "budget exhausted", "key", apiKey.ID, "axis", d.Axis,
 		"spendMicros", d.Spend.Micros, "spendTokens", d.Spend.Tokens)
+	notifyBudgetWebhook(apiKey, limits, "budget_exhausted", d)
 	observ.IncRateLimitReject("budget_"+d.Axis, apiKey.ID)
 	rejectBudgetExhausted(w, d)
 	return true
+}
+
+// RejectKeyBudgetExhausted answers a key that has spent its period budget.
+// The unexported shape serves the middleware's own gate; the export exists so
+// the reservation hold's re-check (#2720) can write the identical refusal
+// when a hold consumed the room the middleware's earlier read saw.
+func RejectKeyBudgetExhausted(w http.ResponseWriter, d budget.Decision) {
+	rejectBudgetExhausted(w, d)
 }
 
 // rlFromRequest recovers the limiter that is running this middleware. The
@@ -138,6 +152,85 @@ func rejectBudgetExhausted(w http.ResponseWriter, d budget.Decision) {
 	handlerutil.WriteJSONError(w, http.StatusPaymentRequired,
 		fmt.Sprintf("Token budget exhausted for this API key (%d of %d this %s period).",
 			d.Spend.Tokens, d.Limits.LimitTokens, d.Limits.Period))
+}
+
+// RejectTagBudgetExhausted answers a request whose tag has spent its ceiling
+// (issue #2716). The shape is the key budget's 402 — Retry-After from the
+// window reset, the spend headers, the billing error envelope — because a
+// client already parsing one budget refusal reads both; the message names the
+// tag so a cost center's caller knows which ceiling stopped the request.
+// Tags carry a cost ceiling only, so there is no token-axis branch here.
+func RejectTagBudgetExhausted(w http.ResponseWriter, d budget.Decision, tag string) {
+	if !d.ResetAt.IsZero() {
+		secs := int(time.Until(d.ResetAt).Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+	w.Header().Set("X-Budget-Limit", budget.FormatMicros(d.Limits.LimitMicros))
+	w.Header().Set("X-Budget-Spent", budget.FormatMicros(d.Spend.Micros))
+	handlerutil.WriteJSONError(w, http.StatusPaymentRequired,
+		fmt.Sprintf("Budget exhausted for tag %q ($%s of $%s this %s period).",
+			tag, budget.FormatMicros(d.Spend.Micros), budget.FormatMicros(d.Limits.LimitMicros), d.Limits.Period))
+}
+
+// RejectModelBudgetExhausted answers a request whose model has spent its
+// ceiling (issue #2718). The shape is the tag budget's 402 — Retry-After from
+// the window reset, the spend headers, the billing error envelope — because a
+// client already parsing one budget refusal reads both; the message names the
+// model so a caller knows which ceiling stopped the request. Models carry a
+// cost ceiling only, so there is no token-axis branch here.
+func RejectModelBudgetExhausted(w http.ResponseWriter, d budget.Decision, model string) {
+	if !d.ResetAt.IsZero() {
+		secs := int(time.Until(d.ResetAt).Seconds())
+		if secs < 1 {
+			secs = 1
+		}
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+	}
+	w.Header().Set("X-Budget-Limit", budget.FormatMicros(d.Limits.LimitMicros))
+	w.Header().Set("X-Budget-Spent", budget.FormatMicros(d.Spend.Micros))
+	handlerutil.WriteJSONError(w, http.StatusPaymentRequired,
+		fmt.Sprintf("Budget exhausted for model %q ($%s of $%s this %s period).",
+			model, budget.FormatMicros(d.Spend.Micros), budget.FormatMicros(d.Limits.LimitMicros), d.Limits.Period))
+}
+
+// RejectSessionBudgetExhausted answers a request whose session has spent its
+// per-session ceiling (issue #2721). The shape is the key budget's 402 — the
+// spend headers and the billing error envelope — because a client already
+// parsing one budget refusal reads both; the message names the session so a
+// runaway agent's operator can tell which loop was stopped. A session window
+// has no reset time: it ends when the agent ends it, so there is no
+// Retry-After to send.
+func RejectSessionBudgetExhausted(w http.ResponseWriter, sessionID string, spentMicros, limitMicros int64) {
+	w.Header().Set("X-Budget-Limit", budget.FormatMicros(limitMicros))
+	w.Header().Set("X-Budget-Spent", budget.FormatMicros(spentMicros))
+	handlerutil.WriteJSONError(w, http.StatusPaymentRequired,
+		fmt.Sprintf("Budget exhausted for session %q ($%s of $%s).",
+			sessionID, budget.FormatMicros(spentMicros), budget.FormatMicros(limitMicros)))
+}
+
+// RejectSessionIterationsExhausted answers a request whose session has spent
+// its iteration ceiling (issue #2721). The status is 429 with the
+// insufficient_quota type — the session's allowance is spent, the same
+// semantic the lifetime token quota's refusal carries — and errclass
+// classifies that type as request-scoped, so a combo failover reading the
+// refusal never cools a provider for the session's own cap.
+func RejectSessionIterationsExhausted(w http.ResponseWriter, sessionID string, used, limit int) {
+	w.Header().Set("X-Session-Iteration-Limit", strconv.Itoa(limit))
+	w.Header().Set("X-Session-Iteration-Used", strconv.Itoa(used))
+	handlerutil.WriteJSONErrorType(w, http.StatusTooManyRequests, "insufficient_quota", "insufficient_quota",
+		fmt.Sprintf("Iteration budget exhausted for session %q (%d/%d calls).", sessionID, used, limit))
+}
+
+// RejectSessionIDRequired answers a request whose key demands a session id
+// (issue #2721, LiteLLM's require_trace_id). 400: the request is missing a
+// required attribution field, not out of budget — the caps cannot be measured
+// on a call that names no session.
+func RejectSessionIDRequired(w http.ResponseWriter) {
+	handlerutil.WriteJSONError(w, http.StatusBadRequest,
+		"session id required: send metadata.session_id in the body or a session header (x-session-id)")
 }
 
 // rejectQuotaExhausted answers a key that has spent its lifetime token budget.

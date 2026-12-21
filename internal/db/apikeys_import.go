@@ -42,9 +42,13 @@ const reservedApiKeyEnv = "9ROUTER_API_KEY"
 // a UUID. Supplying the same id with the same key is the idempotent retry
 // (200 OK); a duplicate secret without a matching id is always a conflict.
 type ImportApiKeyParams struct {
-	ID            string
-	Key           string
-	Name          string
+	ID   string
+	Key  string
+	Name string
+	// Note is the operator-facing annotation the dashboard edits beside the
+	// name (#2626). It travels with the export so a key moved between
+	// instances keeps it; empty stores NULL.
+	Note          string
 	MachineID     string
 	AllowedModels []string
 }
@@ -204,25 +208,37 @@ func (r *Repo) importInsertRow(ctx context.Context, tx *sql.Tx, id string, p Imp
 	lookup := keikey.LookupHash(p.Key)
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	var nameVal, machineVal any
+	var nameVal, machineVal, noteVal any
 	if p.Name != "" {
 		nameVal = p.Name
 	}
 	if p.MachineID != "" {
 		machineVal = p.MachineID
 	}
+	if p.Note != "" {
+		noteVal = p.Note
+	}
 	// isActive is a `?` bound to true rather than a literal 1: apiKeys.isActive
 	// is INTEGER on SQLite and BOOLEAN on PostgreSQL, and the literal 1 is an
 	// integer expression PostgreSQL refuses to coerce to boolean. The binding
 	// stores 1 on SQLite and TRUE on PostgreSQL.
 	if _, err := tx.ExecContext(ctx,
-		`INSERT INTO apiKeys (id, key, name, machineId, isActive, createdAt, keyHash, lookupHash, keyDisplay)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		id, hashedKeySentinel(lookup), nameVal, machineVal, true, now, verifier, lookup, keikey.Mask(p.Key),
+		`INSERT INTO apiKeys (id, key, name, note, machineId, isActive, createdAt, keyHash, lookupHash, keyDisplay)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		id, hashedKeySentinel(lookup), nameVal, noteVal, machineVal, true, now, verifier, lookup, keikey.Mask(p.Key),
 	); err != nil {
 		return nil, fmt.Errorf("import api key %s: insert: %w", id, err)
 	}
 	if err := importInsertAllowlist(ctx, tx, id, p.AllowedModels, now); err != nil {
+		return nil, err
+	}
+	// Copy-on-create default budget (issue #2724): an import carries no
+	// budget fields, so it takes the configured default exactly like a
+	// dashboard-created key — an import must not be the bypass around it.
+	// The idempotent-retry path above returns the stored row untouched, so a
+	// re-import never rewrites a budget the operator has since changed.
+	micros, period := r.defaultKeyBudget()
+	if err := applyCreateKeyBudget(ctx, tx, id, micros, period); err != nil {
 		return nil, err
 	}
 	return r.importReadBack(ctx, tx, id)

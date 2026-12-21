@@ -19,6 +19,7 @@ import (
 	"9router/proxy/internal/handlers/chat"
 	"9router/proxy/internal/handlers/dashboard"
 	"9router/proxy/internal/headroom"
+	"9router/proxy/internal/healthz"
 	"9router/proxy/internal/minimaxcheckin"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
@@ -28,6 +29,7 @@ import (
 	"9router/proxy/internal/shutdown"
 	"9router/proxy/internal/updater"
 	"9router/proxy/internal/uptime"
+	"9router/proxy/internal/webhook"
 )
 
 // ServerModule provides *http.Server and manages its lifecycle and background tasks.
@@ -142,6 +144,10 @@ func ProvideServer(p ServerParams) *http.Server {
 			// /api/autoclaw/checkins/{connectionId}), so no client polling
 			// pattern a WAF could flag as bot traffic accumulates here.
 			db.StartRetentionLoop(shutdown.Context(), p.Repo, db.DefaultRequestDetailRetention)
+			// Daily live-catalog refresh: /v1/models never fetches, so this is
+			// what keeps the persisted catalogs current (dashboard sync button
+			// is the other, on-demand entry point).
+			chat.StartBackgroundLiveCatalogRefresh(shutdown.Context(), p.Repo)
 			// The Gemini Web session cookie is renewed by the site every few
 			// minutes, and the renewed value is what keeps a signed-in
 			// account reaching the models it pays for. Without this loop the
@@ -161,7 +167,21 @@ func ProvideServer(p ServerParams) *http.Server {
 			startLiveCatalogPrewarm(shutdown.Context(), p.Repo, p.ChatHandler)
 			startCLIVersionRefresh(shutdown.Context())
 			startUptimeHeartbeat(shutdown.Context(), p.Repo)
+			// Outbound webhook notifications (issues #2665, #2684) resolve
+			// their config through this source under the package's own 30 s
+			// cache, so a settings save takes effect without a restart.
+			webhook.SetSource(func() *db.SettingsData {
+				s, err := p.Repo.GetSettings()
+				if err != nil {
+					return nil
+				}
+				return s
+			})
 			startHeadroomOnBoot(p.Repo, config.ResolveDataDir())
+			// The local health surface: a stall recorder that keeps /health
+			// honest, and a sweep over this machine's own provider nodes.
+			healthz.StartStallRecorder(shutdown.Context())
+			healthz.StartNodeSweep(shutdown.Context(), p.Repo)
 			// The expose tunnels are supervised for the life of the process:
 			// an enabled tunnel resumes on boot and recovers after sleep, a
 			// network change, or cloudflared exiting. The gates read the
@@ -177,6 +197,12 @@ func ProvideServer(p ServerParams) *http.Server {
 			// It is started here rather than in a provider because it must run
 			// before the server accepts traffic but after the database is up.
 			stopAudit = startAuditTrail(p.Repo)
+			// One full database snapshot per calendar day while the operator
+			// leaves auto-backup on (it is on by default). Runs as the first
+			// background job registry entry (issue #2708): the registry's
+			// immediate boot tick keeps the boot-pass behavior, and every run is
+			// visible under GET /api/jobs with its last-run status.
+			dashboard.StartJobRegistry(shutdown.Context(), p.Repo)
 
 			log.Printf("9router-go Proxy (%s) starting on port %d", updater.CurrentVersion, p.Config.Port)
 

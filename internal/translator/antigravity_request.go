@@ -400,10 +400,20 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 	}
 
 	contentCount := 1
-	var cleanedReq *GeminiRequest
 	var geminiReq GeminiRequest
-	if err := json.Unmarshal(geminiBody, &geminiReq); err == nil {
+	unmarshalErr := json.Unmarshal(geminiBody, &geminiReq)
+	if unmarshalErr == nil {
 		contentCount = len(geminiReq.Contents)
+	}
+	// One identity per call: requestId and labels share the same trajectory and
+	// step so they cannot contradict each other (upstream 2ed59a16). The labels
+	// ride inside the generateContent request, where the schema has a labels
+	// field; the Cloud Code envelope has none and rejects a top-level "labels"
+	// with 400 "Unknown name labels".
+	requestID := antigravityBuildRequestID(sess, modelName, "agent", contentCount)
+	identityLabels, _ := antigravityIdentityForID(requestID, modelName)
+
+	if unmarshalErr == nil {
 		// The official CLI scopes every cascade with a numeric sessionId. Set
 		// it before the copy/marshal chain below: StripCompetitivePrompts and
 		// CloakAntigravityRequest both copy the struct, so the field survives
@@ -431,31 +441,20 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 				}
 			}
 		}
-		cleanedReq = stripped
-	}
-
-	// One identity per call: the wrapper's requestId and the labels riding
-	// inside the request beside sessionId are derived from the same
-	// trajectory and step, so the two can never contradict each other
-	// (upstream 2ed59a16).
-	requestID := antigravityBuildRequestID(sess, modelName, "agent", contentCount)
-	var identityLabels map[string]string
-	if labels, ok := antigravityIdentityForID(requestID, modelName); ok {
-		identityLabels = labels
-	}
-	if cleanedReq != nil {
-		if cleanedReq.Labels == nil {
-			cleanedReq.Labels = make(map[string]string, len(identityLabels))
+		// Caller labels are kept; the identity labels win on collision.
+		if identityLabels != nil {
+			if stripped.Labels == nil {
+				stripped.Labels = make(map[string]string, len(identityLabels))
+			}
+			for k, v := range identityLabels {
+				stripped.Labels[k] = v
+			}
 		}
-		for k, v := range identityLabels {
-			// The identity wins on collision: caller labels are metadata
-			// the IDE sends; the identity labels describe the wire id.
-			cleanedReq.Labels[k] = v
-		}
-		if cleanedBytes, err := json.Marshal(cleanedReq, json.Deterministic(true)); err == nil {
+		if cleanedBytes, err := json.Marshal(stripped, json.Deterministic(true)); err == nil {
 			geminiBody = cleanedBytes
 		}
 	}
+
 	geminiBody = hardenAntigravityRequest(geminiBody, modelName)
 	geminiBody = antigravityCanonicalThinkingLevel(geminiBody)
 
@@ -468,11 +467,6 @@ func WrapForAntigravity(geminiBody []byte, projectID, modelName string, sessionI
 		// keeps its existing agent/<...>/<...>/<...>/<step> shape.
 		RequestID: requestID,
 		Request:   geminiBody,
-	}
-	// Native trajectory labels beside the id: the same labels the inner
-	// request carries.
-	if identityLabels != nil {
-		wrapper.Labels = identityLabels
 	}
 	out, err := json.Marshal(wrapper, json.Deterministic(true))
 	if err != nil {

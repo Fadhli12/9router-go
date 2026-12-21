@@ -23,6 +23,19 @@ type Cache struct {
 	tokensSaved atomic.Int64
 }
 
+// StartJanitor starts the backing store's periodic sweep when that store
+// supports one (the persistent SQLite store). Construction deliberately does
+// not start it: see PersistentLRUStore.StartJanitor. The long-lived boot calls
+// this exactly once; transient ChatHandler constructions never do.
+func (c *Cache) StartJanitor() {
+	if c == nil || c.store == nil {
+		return
+	}
+	if st, ok := c.store.(interface{ StartJanitor() }); ok {
+		st.StartJanitor()
+	}
+}
+
 // New creates a Cache instance with default config and optional enabled predicate.
 func New(cfg Config, store Store, enabledFn ...func() bool) *Cache {
 	if cfg.MaxEntries <= 0 {
@@ -67,9 +80,18 @@ func (c *Cache) Lookup(ctx context.Context, req *translator.OpenAIRequest) (*Ent
 		return nil, 0, false
 	}
 
+	// Per-request controls (#2687): a bypass or force-refresh request wants a
+	// fresh answer — a hot entry is never served, but the fresh response the
+	// upstream produces is still stored.
+	cc := CacheControlFromContext(ctx)
+	if cc.Bypass || cc.ForceRefresh {
+		c.misses.Add(1)
+		return nil, 0, false
+	}
+
 	sessionID := handlerutil.GetSessionID(ctx)
 	steer := steerFromContext(ctx)
-	key := BuildCacheKey(sessionID, req, steer)
+	key := BuildCacheKey(sessionID, req, steer, cc.Namespace)
 	if key == "" {
 		c.misses.Add(1)
 		return nil, 0, false
@@ -83,6 +105,20 @@ func (c *Cache) Lookup(ctx context.Context, req *translator.OpenAIRequest) (*Ent
 
 	// Verify model matches
 	if entry.Model != "" && req.Model != "" && entry.Model != req.Model {
+		c.misses.Add(1)
+		return nil, 0, false
+	}
+
+	// Per-request controls may only narrow the lifetime: the entry's own
+	// override (from the storing request) and the reading request's TTL both
+	// tighten the global default; neither can extend it.
+	ttl := c.cfg.TTL
+	for _, t := range []time.Duration{entry.TTL, cc.TTL} {
+		if t > 0 && (ttl <= 0 || t < ttl) {
+			ttl = t
+		}
+	}
+	if ttl > 0 && time.Since(entry.StoredAt) > ttl {
 		c.misses.Add(1)
 		return nil, 0, false
 	}
@@ -101,8 +137,16 @@ func (c *Cache) Store(ctx context.Context, req *translator.OpenAIRequest, respon
 		return nil
 	}
 
+	// Per-request controls (#2687): no-store opts this response out of the
+	// cache entirely. Bypass and force-refresh skip only the lookup, so the
+	// fresh answer still lands here (Portkey force-refresh semantics).
+	cc := CacheControlFromContext(ctx)
+	if cc.NoStore {
+		return nil
+	}
+
 	sessionID := handlerutil.GetSessionID(ctx)
-	key := BuildCacheKey(sessionID, req, steerFromContext(ctx))
+	key := BuildCacheKey(sessionID, req, steerFromContext(ctx), cc.Namespace)
 	if key == "" {
 		return nil
 	}
@@ -117,6 +161,7 @@ func (c *Cache) Store(ctx context.Context, req *translator.OpenAIRequest, respon
 		ResponseBody: responseBody,
 		ContentType:  contentType,
 		StoredAt:     time.Now(),
+		TTL:          cc.TTL,
 	}
 
 	return c.store.Put(ctx, key, entry)
@@ -160,7 +205,9 @@ func (c *Cache) ListEntries(page, limit int, search, model, sortBy, sortOrder st
 	if c == nil || c.store == nil {
 		return nil, 0
 	}
-	entries := c.store.Entries()
+	// Metadata listing only: EntryMetas skips the per-entry body clone
+	// Entries() takes under the store lock.
+	entries := c.store.EntryMetas()
 	filtered := make([]EntryMeta, 0, len(entries))
 	searchLower := strings.ToLower(search)
 	modelLower := strings.ToLower(model)

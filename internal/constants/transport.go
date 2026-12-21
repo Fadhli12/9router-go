@@ -105,6 +105,31 @@ func resolveKeepAliveTimeout() time.Duration {
 	return defaultKeepAliveTimeout
 }
 
+// ClaudeTLSPoolIdleTimeoutEnv names the operator override for the idle-connection
+// TTL of the Claude Code wire transport pool (api.anthropic.com), in
+// milliseconds. Upstream decolua/9router's wreq-js transport reads the same
+// variable for the same pool; it is separate from FETCH_KEEPALIVE_TIMEOUT_MS
+// because that one bounds the shared Go pool, whose idle sockets the edge reaps
+// in seconds, while a wire-faithful session ticket on a 1.1 connection is worth
+// holding for a whole idle window.
+const ClaudeTLSPoolIdleTimeoutEnv = "CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS"
+
+// DefaultClaudeTLSPoolIdleTimeout is the idle TTL the Claude Code wire pool
+// uses when the operator sets nothing (upstream default, 90s).
+const DefaultClaudeTLSPoolIdleTimeout = 90 * time.Second
+
+// ResolveClaudeTLSPoolIdleTimeout reads CLAUDE_TLS_POOL_IDLE_TIMEOUT_MS
+// (milliseconds) and returns the Claude Code wire pool's idle-connection TTL; an
+// unset, empty or non-numeric value keeps DefaultClaudeTLSPoolIdleTimeout.
+func ResolveClaudeTLSPoolIdleTimeout() time.Duration {
+	if raw := os.Getenv(ClaudeTLSPoolIdleTimeoutEnv); raw != "" {
+		if ms, err := strconv.Atoi(raw); err == nil && ms > 0 {
+			return time.Duration(ms) * time.Millisecond
+		}
+	}
+	return DefaultClaudeTLSPoolIdleTimeout
+}
+
 // DefaultResponseHeaderTimeout is how long the chat transport waits for an
 // upstream's response headers. A large prompt can spend minutes in prefill
 // before the upstream sends the first byte, so this is a bound against a dead
@@ -116,6 +141,19 @@ const DefaultResponseHeaderTimeout = 2 * time.Minute
 // DefaultResponseHeaderTimeout, in milliseconds. Upstream decolua/9router reads
 // the same variable for its fetch connect timeout.
 const ResponseHeaderTimeoutEnv = "FETCH_CONNECT_TIMEOUT_MS"
+
+// DefaultConnectTimeout bounds the total connect phase of one upstream
+// attempt: the dial, a proxy CONNECT and the TLS handshake together. Each
+// phase already carried its own bound (dial 30s, the stdlib's proxy CONNECT
+// 60s, TLS handshake 10s) and nothing bounded the sum, so a request to a dead
+// upstream burned ~100s of connect before the response-header wait even
+// started, and the combo failover repeated the stack per account. The budget
+// covers the connect phase only — once RoundTrip returns with response
+// headers the deadline is cancelled, so a slow stream is never cut. A healthy
+// connect is milliseconds, so the bound never sees a healthy path. Operator
+// behaviour ported from 9router-pro v0.5.109-pro.19 (opt79); deliberately a
+// constant rather than a new env surface.
+const DefaultConnectTimeout = 45 * time.Second
 
 // MinimaxCodeResponseHeaderTimeoutEnv names the operator override for the
 // MiniMax Code regions' response-header wait, in milliseconds. Both regions

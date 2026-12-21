@@ -141,6 +141,10 @@ var KnownProviders = map[string]ProviderConfig{
 		ImageURL:       "https://openrouter.ai/api/v1/images/generations",
 		VideoURL:       "https://openrouter.ai/api/v1/videos",
 		SystemoneURL:   "https://openrouter.ai/api/v1/systemone",
+		// Speech lives on its own endpoint: OpenRouter rejects speech models
+		// sent to Chat Completions and points callers at /audio/speech
+		// (upstream decolua/9router@689b2138).
+		TTSURL: "https://openrouter.ai/api/v1/audio/speech",
 		StaticHeaders: map[string]string{
 			"HTTP-Referer": "https://endpoint-proxy.local",
 			"X-Title":      "Endpoint Proxy",
@@ -168,7 +172,7 @@ var KnownProviders = map[string]ProviderConfig{
 		DefaultAPIKey: "public",
 		NoAuth:        true,
 		SystemoneURL:  "https://opencode.ai/zen/v1/systemone",
-		StaticHeaders: map[string]string{"x-opencode-client": "cli", "User-Agent": "opencode/latest/2.5.1/cli"},
+		StaticHeaders: map[string]string{"x-opencode-client": "cli", "User-Agent": "opencode/latest/2.6.4/cli"},
 	},
 	// Pay-as-you-go lane (upstream open-sse/providers/registry/opencode-zen.js):
 	// a key is required, and the same key answers /chat/completions, /messages
@@ -473,6 +477,27 @@ var KnownProviders = map[string]ProviderConfig{
 			"x-codebuddy-request": "1",
 		},
 	},
+	// WorkBuddy (Tencent) — "Sign in with WorkBuddy" device-flow plan traffic on
+	// its own gateway, a separate product from CodeBuddy CN/Intl with its own
+	// host, account and catalogue (upstream decolua/9router 91c02d64,
+	// open-sse/config/workbuddy.js). The channel-attribution headers ride every
+	// route, including the auth routes, so the executor cannot synthesise them
+	// per request the way CodeBuddy does.
+	"workbuddy": {
+		BaseURL:        "https://www.workbuddy.ai/v2/chat/completions",
+		AuthHeader:     "Authorization",
+		AuthScheme:     "bearer",
+		ThinkingFormat: "openai",
+		StaticHeaders: map[string]string{
+			"User-Agent":       workbuddyUserAgent,
+			"X-Product":        "SaaS",
+			"X-IDE-Type":       "WorkBuddy",
+			"X-IDE-Name":       "WorkBuddy",
+			"X-IDE-Version":    workbuddyUAVersion,
+			"X-Requested-With": "XMLHttpRequest",
+			"X-Domain":         "www.workbuddy.ai",
+		},
+	},
 	"gitlab": {
 		BaseURL:    "https://gitlab.com/api/v4/chat/completions",
 		AuthHeader: "Authorization",
@@ -608,16 +633,31 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthScheme: "bearer",
 		Format:     "openai-responses",
 	},
+	"commandcode-go": {
+		// The CLI's own generate lane, reached with the API key the OAuth
+		// sign-in at commandcode.ai/studio issues (user_...). Headers follow
+		// command-code@1.96.2 (cmdcode2api reference, verified on
+		// /v1/generate); the executor adds the per-conversation
+		// x-session-id and x-project-slug/x-taste-learning.
+		BaseURL:    "https://api.commandcode.ai/v1/generate",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		StaticHeaders: map[string]string{
+			"User-Agent":             "cli",
+			"x-command-code-version": "1.96.2",
+			"x-cli-environment":      "production",
+		},
+	},
 	"commandcode": {
 		BaseURL:    "https://api.commandcode.ai/alpha/generate",
 		AuthHeader: "Authorization",
 		AuthScheme: "bearer",
 		StaticHeaders: map[string]string{
-			// Static identity headers of command-code@1.88.5
-			// buildCommandAuthHeaders() (upstream decolua/9router b1effa03,
-			// version aligned to CLI v1.88.5 in decolua/9router@b114fa9f).
+			// Static identity headers of command-code@1.96.1
+			// buildCommandAuthHeaders() (upstream decolua/9router de47e14a,
+			// v0.6.3; versions were 1.88.5 at b114fa9f, 1.88.0 at b1effa03).
 			"User-Agent":             "cli",
-			"x-command-code-version": "1.88.5",
+			"x-command-code-version": "1.96.1",
 			"x-cli-environment":      "production",
 			"x-cli-surface":          "cli",
 			"x-taste-learning":       "false",
@@ -725,6 +765,21 @@ var KnownProviders = map[string]ProviderConfig{
 			// Upstream sends `version` next to the User-Agent; the codex
 			// backend gates newer models on the pair.
 			"version": CodexCLIVersionHeader,
+		},
+	},
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC) plan-usage OAuth on the
+	// public Responses API, drawn from the plan quota and strictly separate
+	// from the codex backend above (upstream decolua/9router 91c02d64,
+	// open-sse/config/chatgpt.js + providers/registry/chatgpt.js). The plan
+	// scope is gated in the executor: a token issued without
+	// chatgpt.tokens.use.direct answers 403 rather than burning a request.
+	"chatgpt": {
+		BaseURL:    "https://api.openai.com/v1/responses",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+		Format:     "openai-responses",
+		StaticHeaders: map[string]string{
+			"User-Agent": "9Router",
 		},
 	},
 	"grok-cli": {
@@ -1232,6 +1287,26 @@ var KnownProviders = map[string]ProviderConfig{
 		AuthHeader:     "Authorization",
 		AuthScheme:     "bearer",
 		ThinkingFormat: "tokenrouter",
+	},
+	// TOTU AI — OpenAI-compatible NewAPI gateway (totu-ai.com). One bearer
+	// key reaches every model id it sells; the catalogue at /v1/models
+	// requires the key, so it is wired as a live fetch.
+	"totu-ai": {
+		BaseURL:    "https://totu-ai.com/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+	},
+	// Nodecode - OpenAI-compatible zero-data-retention API (https://nodecode.ai/cyber).
+	"nodecode": {
+		BaseURL:    "https://api.nodecode.ai/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
+	},
+	// Atlara - local-first, OpenAI-compatible API (https://atlara.ai).
+	"atlara": {
+		BaseURL:    "https://api.atlara.ai/v1/chat/completions",
+		AuthHeader: "Authorization",
+		AuthScheme: "bearer",
 	},
 	"trae": {
 		BaseURL:    "https://core-normal.trae.ai/api/remote/v1",

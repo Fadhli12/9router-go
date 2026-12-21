@@ -4,6 +4,7 @@ package integration
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -65,7 +66,19 @@ type Env struct {
 	Repo    *db.Repo
 	APIKey  string
 
+	Chat *chat.ChatHandler
+
 	client *http.Client
+}
+
+// RefreshLiveCatalogs seeds the live-catalog caches for every connection with
+// a resolver — the cache-only /v1/models divergence's discovery entry point —
+// so integration tests that assert on live-feed models see them listed.
+func (e *Env) RefreshLiveCatalogs(t *testing.T) {
+	t.Helper()
+	if _, _, _, err := e.Chat.RefreshLiveCatalogs(context.Background(), ""); err != nil {
+		t.Fatalf("refresh live catalogs: %v", err)
+	}
 }
 
 // newEnv starts an isolated gateway. Cleanup stops the HTTP server and closes
@@ -140,7 +153,7 @@ func newEnvWithTokenSaver(t *testing.T, build func(*db.Repo) *handlers.TokenSave
 		ts = build(repo)
 	}
 
-	router, _, err := app.ProvideRouter(repo, ts)
+	router, chatH, err := app.ProvideRouter(repo, ts)
 	if err != nil {
 		t.Fatalf("provide router: %v", err)
 	}
@@ -150,6 +163,7 @@ func newEnvWithTokenSaver(t *testing.T, build func(*db.Repo) *handlers.TokenSave
 	return &Env{
 		BaseURL: srv.URL,
 		Repo:    repo,
+		Chat:    chatH,
 		APIKey:  clientKey,
 		client:  srv.Client(),
 	}

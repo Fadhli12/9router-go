@@ -16,7 +16,7 @@ import (
 
 // TestTierAutoVisionColdFeedCancellation pins the cold-feed cancellation
 // contract tierLiveFeed depends on (tier_auto_vision.go: cancelled request ctx
-// aborts inside resolveLiveCatalog):
+// aborts inside refreshTierLiveCatalog):
 //
 //   - the caller that started the shared flight unwinds on its own ctx.Done
 //     immediately, without waiting for the upstream /models response;
@@ -71,13 +71,12 @@ func TestTierAutoVisionColdFeedCancellation(t *testing.T) {
 		APIKey:               "sk-tier-auto-cancel",
 		ProviderSpecificData: map[string]any{"baseUrl": srv.URL},
 	}
-	const providerID = "openai-compatible-tier-auto-cancel"
 
 	leaderCtx, cancelLeader := context.WithCancel(context.Background())
 	t.Cleanup(cancelLeader)
 	leaderDone := make(chan []LiveModel, 1)
 	go func() {
-		leaderDone <- h.resolveLiveCatalog(leaderCtx, conn, connData, providerID)
+		leaderDone <- h.refreshTierLiveCatalog(leaderCtx, conn, connData)
 	}()
 
 	select {
@@ -93,7 +92,7 @@ func TestTierAutoVisionColdFeedCancellation(t *testing.T) {
 	// blocked upstream.
 	followerDone := make(chan []LiveModel, 1)
 	go func() {
-		followerDone <- h.resolveLiveCatalog(context.Background(), conn, connData, providerID)
+		followerDone <- h.refreshTierLiveCatalog(context.Background(), conn, connData)
 	}()
 
 	// The leader's client disconnects. It must return before the upstream is

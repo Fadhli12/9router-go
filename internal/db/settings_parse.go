@@ -6,6 +6,7 @@ import (
 
 	"9router/proxy/internal/codexplan"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/pricing"
 	json "encoding/json/v2"
 )
 
@@ -23,6 +24,9 @@ func parseSettings(rawData string) (*SettingsData, bool) {
 
 	s := DefaultSettings()
 	applyRTKSettings(s, raw)
+	applyTagBudgetSettings(s, raw)
+	applyModelBudgetSettings(s, raw)
+	applyBudgetReservationSettings(s, raw)
 	applyPromptSettings(s, raw)
 	applyHeadroomSettings(s, raw)
 	applyCacheSettings(s, raw)
@@ -39,7 +43,249 @@ func parseSettings(rawData string) (*SettingsData, bool) {
 	applyTotalRequestTimeout(s, raw)
 	applyPerModelRateLimit(s, raw)
 	applyCodexPlanOrder(s, raw)
+	applyUserModelPricing(s, raw)
+	applyAutoBackup(s, raw)
+	applyHooks(s, raw)
+	applyWebhookSettings(s, raw)
+	applyStreamRecoverySettings(s, raw)
+	applyDefaultKeyBudgetSettings(s, raw)
 	return s, true
+}
+
+// applyHooks reads the operator's pre-call and post-call hook lists
+// (issue #2715). A stored entry without a URL is dropped: it could only ever
+// fail its dial, and a hook that does nothing while sitting on the settings
+// page is a silent lie.
+func applyHooks(s *SettingsData, raw map[string]any) {
+	s.PreCallHooks = readHookList(raw["preCallHooks"])
+	s.PostCallHooks = readHookList(raw["postCallHooks"])
+}
+
+func readHookList(v any) []HookConfig {
+	items, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]HookConfig, 0, len(items))
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		url, _ := entry["url"].(string)
+		if url == "" {
+			continue
+		}
+		hook := HookConfig{URL: url}
+		// json/v2 decodes every JSON number as float64 here, so the numeric
+		// reads are float64 assertions, not int.
+		if ms, ok := entry["timeoutMs"].(float64); ok && ms > 0 {
+			hook.TimeoutMs = int(ms)
+		}
+		if blocking, ok := entry["blocking"].(bool); ok {
+			hook.Blocking = blocking
+		}
+		out = append(out, hook)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// applyStreamRecoverySettings reads the transparent stream-recovery switches
+// (issue #2713). Both are opt-in: the holdback costs TTFT, so a settings row
+// that never named them keeps them off.
+func applyStreamRecoverySettings(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["streamRecoveryEnabled"].(bool); ok {
+		s.StreamRecoveryEnabled = v
+	}
+	if v, ok := raw["streamLengthContinuationEnabled"].(bool); ok {
+		s.StreamLengthContinuationEnabled = v
+	}
+}
+
+// applyDefaultKeyBudgetSettings reads the copy-on-create budget pair
+// (issue #2724). The parse is the pair's only read path — the settings API
+// writes the raw JSON and a backup import can too — so the period vocabulary
+// is enforced here: a stored value outside daily|weekly|monthly|total reads as
+// absent, and the engine's monthly fallback never has to guess what a typo
+// meant.
+func applyDefaultKeyBudgetSettings(s *SettingsData, raw map[string]any) {
+	if n, ok := raw["defaultKeyBudgetMicros"].(float64); ok && n > 0 {
+		s.DefaultKeyBudgetMicros = int64(n)
+	}
+	if p, ok := raw["defaultKeyBudgetPeriod"].(string); ok {
+		p = strings.ToLower(strings.TrimSpace(p))
+		if IsValidPlanPeriod(p) {
+			s.DefaultKeyBudgetPeriod = p
+		}
+	}
+}
+
+// applyWebhookSettings reads the outbound webhook notification block
+// (issues #2665, #2684). The events object merges member by member, so a
+// payload that names only one flag keeps the stored flags beside it; a
+// stored row that never named maskCredentials keeps the default (masking on).
+func applyWebhookSettings(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["webhookEnabled"].(bool); ok {
+		s.WebhookEnabled = v
+	}
+	if v, ok := raw["webhookUrl"].(string); ok {
+		s.WebhookUrl = v
+	}
+	if v, ok := raw["webhookSecret"].(string); ok {
+		s.WebhookSecret = v
+	}
+	if vm, ok := raw["webhookEvents"].(map[string]any); ok {
+		if v, ok := vm["usage"].(bool); ok {
+			s.WebhookEvents.Usage = v
+		}
+		if v, ok := vm["quota"].(bool); ok {
+			s.WebhookEvents.Quota = v
+		}
+		if v, ok := vm["error"].(bool); ok {
+			s.WebhookEvents.Error = v
+		}
+		if v, ok := vm["maskCredentials"].(bool); ok {
+			s.WebhookEvents.MaskCredentials = &v
+		}
+	}
+}
+
+// applySystemPromptPresets reads the named custom-prompt presets (upstream
+// parity decolua/9router@a7a2848f). A preset without a name, or with a pair
+// missing a message, is dropped: a half-filled example turn would be
+// prepended to real conversations. The active preset's system text becomes
+// the injected prefix, and a legacy prefix edit lands in the active preset,
+// so both edit surfaces stay in step.
+func applySystemPromptPresets(s *SettingsData, raw map[string]any) {
+	cfg, ok := raw["systemPromptPresets"].(map[string]any)
+	if !ok {
+		return
+	}
+	active := handlerutil.GetString(cfg, "active")
+	var presets []SystemPromptPreset
+	items, _ := cfg["presets"].([]any)
+	for _, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimSpace(handlerutil.GetString(m, "name"))
+		pairs, ok := presetPairs(m["pairs"])
+		if name == "" || !ok {
+			continue
+		}
+		presets = append(presets, SystemPromptPreset{
+			Name:   name,
+			System: handlerutil.GetString(m, "system"),
+			Pairs:  pairs,
+		})
+	}
+	if len(presets) == 0 {
+		return
+	}
+	if legacy := handlerutil.GetString(raw, "systemPromptPrefix"); legacy != "" {
+		for i := range presets {
+			if presets[i].Name == active {
+				presets[i].System = legacy
+			}
+		}
+	}
+	s.SystemPromptPresets = &SystemPromptPresetConfig{Active: active, Presets: presets}
+	for _, p := range presets {
+		if p.Name == active {
+			s.SystemPromptPrefix = p.System
+		}
+	}
+}
+
+// presetPairs reads a preset's example turns. An absent or empty list is a
+// preset with no pairs; a list with an incomplete pair is refused.
+func presetPairs(v any) ([]SystemPromptPair, bool) {
+	arr, ok := v.([]any)
+	if !ok || len(arr) == 0 {
+		return nil, true
+	}
+	pairs := make([]SystemPromptPair, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		user := strings.TrimSpace(handlerutil.GetString(m, "user"))
+		assistant := strings.TrimSpace(handlerutil.GetString(m, "assistant"))
+		if user == "" || assistant == "" {
+			return nil, false
+		}
+		pairs = append(pairs, SystemPromptPair{User: user, Assistant: assistant})
+	}
+	return pairs, true
+}
+
+// applyUserModelPricing reads the operator price overlay (OmniRoute
+// catalogUserPricing.ts pricing source `user`): provider -> model ->
+// {input, output, cached, cache_creation}, the four numeric fields the spec
+// prices. A row that carries none of them is dropped rather than stored as a
+// zero price that would silently cost every request on that model nothing.
+func applyUserModelPricing(s *SettingsData, raw map[string]any) {
+	up, ok := raw["userModelPricing"].(map[string]any)
+	if !ok {
+		return
+	}
+	out := make(map[string]map[string]pricing.ModelPricing, len(up))
+	for provider, models := range up {
+		pm, ok := models.(map[string]any)
+		if !ok {
+			continue
+		}
+		row := make(map[string]pricing.ModelPricing, len(pm))
+		for model, v := range pm {
+			fm, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			p := pricing.ModelPricing{}
+			anySet := false
+			if n, ok := fm["input"].(float64); ok {
+				p.InputPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["output"].(float64); ok {
+				p.OutputPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["cached"].(float64); ok {
+				p.CachedPer1M = n
+				anySet = true
+			}
+			if n, ok := fm["cache_creation"].(float64); ok {
+				p.CacheCreationPer1M = n
+				anySet = true
+			}
+			if anySet {
+				row[model] = p
+			}
+		}
+		if len(row) > 0 {
+			out[provider] = row
+		}
+	}
+	if len(out) > 0 {
+		s.UserModelPricing = out
+	}
+}
+
+// applyAutoBackup reads the daily snapshot knobs. The keep count is clamped
+// at use, not here, so the stored row stays what the operator wrote.
+func applyAutoBackup(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["autoBackupEnabled"].(bool); ok {
+		s.AutoBackupEnabled = v
+	}
+	if v, ok := raw["autoBackupKeep"].(float64); ok {
+		s.AutoBackupKeep = int(v)
+	}
 }
 
 // applyPerModelRateLimit reads the per-model cap block. A value outside its
@@ -81,6 +327,37 @@ func applyPerModelRateLimit(s *SettingsData, raw map[string]any) {
 		}
 	}
 	s.PerModelRateLimit = cfg
+}
+
+// applyCavemanScopes reads the per-key / per-model Caveman overrides. An
+// unset switch or level keeps inheriting the scope below it, so a scope that
+// names only one field is a valid partial override.
+func applyCavemanScopes(s *SettingsData, raw map[string]any) {
+	scopesRaw, ok := raw["cavemanScopes"].(map[string]any)
+	if !ok || len(scopesRaw) == 0 {
+		return
+	}
+	scopes := make(map[string]CavemanScope, len(scopesRaw))
+	for k, v := range scopesRaw {
+		sm, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		scope := CavemanScope{}
+		if b, ok := sm["enabled"].(bool); ok {
+			scope.Enabled = &b
+		}
+		if lvl := handlerutil.GetString(sm, "level"); lvl != "" {
+			scope.Level = lvl
+		}
+		if scope.Enabled == nil && scope.Level == "" {
+			continue
+		}
+		scopes[k] = scope
+	}
+	if len(scopes) > 0 {
+		s.CavemanScopes = scopes
+	}
 }
 
 // applyTotalRequestTimeout reads the end-to-end request bound. A negative value
@@ -162,6 +439,88 @@ func applyRTKSettings(s *SettingsData, raw map[string]any) {
 	}
 }
 
+// applyBudgetReservationSettings reads the in-flight reservation toggle
+// (issue #2720). Default on, so only a stored true disables it; the read is
+// per request, which is what makes an operator's flip take effect live.
+func applyBudgetReservationSettings(s *SettingsData, raw map[string]any) {
+	if v, ok := raw["budgetReservationDisabled"].(bool); ok {
+		s.BudgetReservationDisabled = v
+	}
+}
+
+// applyTagBudgetSettings parses the per-tag spend ceilings (#2716). A tag
+// key is stored normalized (trimmed, lowercased) to match the ledger column's
+// members; an entry that arms no ceiling is dropped so a typo reads as absent
+// rather than as a budget that never fires.
+func applyTagBudgetSettings(s *SettingsData, raw map[string]any) {
+	m, ok := raw["tagBudgets"].(map[string]any)
+	if !ok || len(m) == 0 {
+		return
+	}
+	out := make(map[string]TagBudgetConfig, len(m))
+	for k, v := range m {
+		tag := strings.ToLower(strings.TrimSpace(k))
+		if tag == "" {
+			continue
+		}
+		entry, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		cfg := TagBudgetConfig{}
+		if n, ok := entry["limitMicros"].(float64); ok && n > 0 {
+			cfg.LimitMicros = int64(n)
+		}
+		if p, ok := entry["period"].(string); ok {
+			cfg.Period = strings.ToLower(strings.TrimSpace(p))
+		}
+		if cfg.LimitMicros <= 0 {
+			continue
+		}
+		out[tag] = cfg
+	}
+	if len(out) > 0 {
+		s.TagBudgets = out
+	}
+}
+
+// applyModelBudgetSettings parses the per-model spend ceilings (issue #2718).
+// An entry key names a model exactly or as a glob in the same spelling the
+// operator wrote — matching is case-insensitive at the gate, so the key is
+// only trimmed here. An entry that arms no ceiling is dropped so a typo reads
+// as absent rather than as a budget that never fires.
+func applyModelBudgetSettings(s *SettingsData, raw map[string]any) {
+	m, ok := raw["modelBudgets"].(map[string]any)
+	if !ok || len(m) == 0 {
+		return
+	}
+	out := make(map[string]TagBudgetConfig, len(m))
+	for k, v := range m {
+		model := strings.TrimSpace(k)
+		if model == "" {
+			continue
+		}
+		entry, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		cfg := TagBudgetConfig{}
+		if n, ok := entry["limitMicros"].(float64); ok && n > 0 {
+			cfg.LimitMicros = int64(n)
+		}
+		if p, ok := entry["period"].(string); ok {
+			cfg.Period = strings.ToLower(strings.TrimSpace(p))
+		}
+		if cfg.LimitMicros <= 0 {
+			continue
+		}
+		out[model] = cfg
+	}
+	if len(out) > 0 {
+		s.ModelBudgets = out
+	}
+}
+
 func applyPromptSettings(s *SettingsData, raw map[string]any) {
 	if v, ok := raw["cavemanEnabled"].(bool); ok {
 		s.CavemanEnabled = v
@@ -184,6 +543,7 @@ func applyPromptSettings(s *SettingsData, raw map[string]any) {
 	if v := handlerutil.GetString(raw, "cavemanPreserveKeywords"); v != "" {
 		s.CavemanPreserveKeywords = v
 	}
+	applyCavemanScopes(s, raw)
 	if v, ok := raw["ponytailEnabled"].(bool); ok {
 		s.PonytailEnabled = v
 	}
@@ -205,6 +565,7 @@ func applyPromptSettings(s *SettingsData, raw map[string]any) {
 	if v := handlerutil.GetString(raw, "systemPromptSuffix"); v != "" {
 		s.SystemPromptSuffix = v
 	}
+	applySystemPromptPresets(s, raw)
 	if v, ok := raw["reaAllowEnabled"].(bool); ok {
 		s.ReaAllowEnabled = v
 	}
@@ -250,6 +611,9 @@ func applyCacheSettings(s *SettingsData, raw map[string]any) {
 	if v, ok := raw["promptCacheEnabled"].(bool); ok {
 		s.PromptCacheEnabled = v
 	}
+	if v, ok := raw["promptTemplatesEnabled"].(bool); ok {
+		s.PromptTemplatesEnabled = v
+	}
 	if v, ok := raw["semanticCacheEnabled"].(bool); ok {
 		s.SemanticCacheEnabled = v
 	}
@@ -258,6 +622,9 @@ func applyCacheSettings(s *SettingsData, raw map[string]any) {
 	}
 	if v, ok := raw["semanticCacheMaxEntries"].(float64); ok && v > 0 {
 		s.SemanticCacheMaxEntries = int(v)
+	}
+	if v, ok := raw["idempotencyWindowMs"].(float64); ok && v > 0 {
+		s.IdempotencyWindowMs = int(v)
 	}
 	// Only the two known windows are accepted: an unknown value would leave the
 	// head anchors on the default 5m while the dashboard showed something else.
@@ -275,6 +642,17 @@ func applyObservabilitySettings(s *SettingsData, raw map[string]any) {
 	}
 	if v := handlerutil.GetString(raw, "observabilityMode"); v != "" {
 		s.ObservabilityMode = v
+	}
+	if v, ok := raw["traceTailSamplingEnabled"].(bool); ok {
+		s.TraceTailSamplingEnabled = v
+	}
+	// Only a real JSON number arms the rate; a string payload must read as
+	// unset rather than panic the type assert.
+	if v, ok := raw["traceTailSampleRate"].(float64); ok {
+		s.TraceTailSampleRate = &v
+	}
+	if v := settingsInt(raw["traceTailSlowMs"]); v > 0 {
+		s.TraceTailSlowMs = v
 	}
 	if v := settingsInt(raw["retentionDays"]); v >= 0 && raw["retentionDays"] != nil {
 		s.RetentionDays = v

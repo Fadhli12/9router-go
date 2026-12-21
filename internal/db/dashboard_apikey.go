@@ -5,7 +5,9 @@ import (
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -49,6 +51,13 @@ type CreateApiKeyParams struct {
 	AllowedProviders string
 	TokenQuota       int
 	ContextLimit     int
+	// LimitMicros and BudgetPeriod are the key's initial per-period budget
+	// (issue #2724). Pointers so "the request set none" stays distinct from
+	// an explicit 0: nil copies the configured default budget, while a
+	// non-nil value — including 0, "no budget" — is the operator's explicit
+	// choice and always wins.
+	LimitMicros  *int64
+	BudgetPeriod *string
 }
 
 // CreateApiKeyWithLimits inserts a new client API key and writes its initial
@@ -66,10 +75,11 @@ func (r *Repo) CreateApiKeyWithLimits(ctx context.Context, p CreateApiKeyParams)
 		machineVal = p.MachineID
 	}
 
-	// Resolve the apiKeys column set before the transaction opens: the probe
-	// may borrow a second pool connection, and with a pool of one it would
-	// wait forever on the connection this transaction holds.
+	// Resolve the column set and copy-on-create budget before opening the
+	// transaction. Both may read through the pool and would otherwise wait
+	// on the transaction itself when the pool has just one connection.
 	columns := r.apiKeyColumnsFor()
+	micros, period := r.resolveCreateKeyBudget(p)
 	tx, err := r.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin create api key %s: %w", p.ID, err)
@@ -119,6 +129,12 @@ func (r *Repo) CreateApiKeyWithLimits(ctx context.Context, p CreateApiKeyParams)
 		}
 	}
 
+	// Copy-on-create budget (issue #2724). Written inside the same
+	// transaction as everything above, so a failure leaves no unbounded key.
+	if err := applyCreateKeyBudget(ctx, tx, p.ID, micros, period); err != nil {
+		return err
+	}
+
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit create api key %s: %w", p.ID, err)
 	}
@@ -141,6 +157,58 @@ func (r *Repo) CreateApiKeyWithOptions(id, key, name, machineID string, maxConcu
 		MaxConcurrent:    maxConcurrent,
 		AllowedProviders: allowedProviders,
 	})
+}
+
+// resolveCreateKeyBudget returns the limitMicros/budgetPeriod pair a new key
+// is created with (issue #2724). An explicit create-request budget wins —
+// including explicit 0, the operator choosing "no budget" — and a request
+// that sets none copies the configured default, LiteLLM's
+// default_key_generate_params semantics: copy-on-create, so a later edit to
+// the default never touches keys that already exist.
+func (r *Repo) resolveCreateKeyBudget(p CreateApiKeyParams) (int64, string) {
+	if p.LimitMicros != nil {
+		return *p.LimitMicros, normalizeBudgetPeriod(p.BudgetPeriod)
+	}
+	return r.defaultKeyBudget()
+}
+
+// defaultKeyBudget reads the copy-on-create budget pair (issue #2724). An
+// unreadable settings row yields no default: a failed settings read must not
+// block key creation, and "no default" is the pre-feature behaviour.
+func (r *Repo) defaultKeyBudget() (int64, string) {
+	s, err := r.GetSettings()
+	if err != nil || s == nil {
+		log.Warn("db", "default key budget: settings read failed", "error", err)
+		return 0, ""
+	}
+	return s.DefaultKeyBudgetMicros, s.DefaultKeyBudgetPeriod
+}
+
+// normalizeBudgetPeriod unwraps the optional period, trimmed and lowercased so
+// the column carries one canonical spelling, the way SetApiKeyDefaultTag
+// normalizes its value.
+func normalizeBudgetPeriod(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(*p))
+}
+
+// applyCreateKeyBudget writes the copy-on-create budget inside the caller's
+// transaction (issue #2724): the ceiling and its window land with the key or
+// not at all. A zero micros writes nothing — 0 means "no budget", and the
+// columns' own defaults are exactly that.
+func applyCreateKeyBudget(ctx context.Context, tx *sql.Tx, id string, micros int64, period string) error {
+	if micros <= 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE apiKeys SET limitMicros = ?, budgetPeriod = ? WHERE id = ?`,
+		micros, period, id,
+	); err != nil {
+		return fmt.Errorf("set api key default budget %s: %w", id, err)
+	}
+	return nil
 }
 
 // CreateApiKey inserts a new client API key with isActive set to 1.
@@ -328,6 +396,61 @@ func (r *Repo) SetApiKeyPeriodBudget(keyID string, limitMicros, limitTokens int6
 	)
 	if err != nil {
 		return fmt.Errorf("set api key period budget %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// SetApiKeyDefaultTag sets the tag a key's requests inherit when they name
+// none of their own (#2716). Empty clears the inheritance. The value is
+// stored normalized (trimmed, lowercased) so the ledger write needs no
+// re-normalize and the column carries one canonical spelling.
+func (r *Repo) SetApiKeyDefaultTag(keyID, tag string) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET defaultTag = ? WHERE id = ?`,
+		strings.ToLower(strings.TrimSpace(tag)), keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key default tag %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// SetApiKeySessionCaps sets the per-session budget and iteration caps for an
+// API key (issue #2721): what one agent session on this key may spend (USD
+// micros), how many LLM calls it may make, and whether a request that
+// carries no session id is refused outright (LiteLLM's require_trace_id).
+//
+// 0/false mean "not set", the same convention the period budget uses, so a
+// dashboard dialog that blanks a field disables that axis rather than
+// setting it to zero.
+func (r *Repo) SetApiKeySessionCaps(keyID string, maxBudgetPerSession int64, maxIterations int, requireSessionID bool) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET maxBudgetPerSession = ?, maxIterations = ?, requireSessionID = ? WHERE id = ?`,
+		maxBudgetPerSession, maxIterations, boolToInt(requireSessionID), keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key session caps %s: %w", keyID, err)
+	}
+	return nil
+}
+
+// SetApiKeyTempBudget sets the temporary budget top-up for an API key
+// (issue #2723, LiteLLM's temp_budget_increase / temp_budget_expiry): a
+// bounded one-off raise to the period cap while now < expiry. The base
+// limitMicros is never touched by this write.
+//
+// The write is a REPLACE, not an increment: re-sending a raise substitutes
+// the previous one, and 0/"" clears it — an increase can never stack. expiry
+// is stored verbatim RFC3339 (” = none); the RFC3339 shape is validated at
+// the dashboard boundary, so an unparseable value here means a hand-edited
+// database, and the budget engine treats an unparseable expiry as no raise.
+func (r *Repo) SetApiKeyTempBudget(keyID string, raiseMicros int64, expiry string) error {
+	_, err := r.db.ExecContext(context.Background(),
+		`UPDATE apiKeys SET tempBudgetIncreaseMicros = ?, tempBudgetExpiry = ? WHERE id = ?`,
+		raiseMicros, expiry, keyID,
+	)
+	if err != nil {
+		return fmt.Errorf("set api key temp budget %s: %w", keyID, err)
 	}
 	return nil
 }

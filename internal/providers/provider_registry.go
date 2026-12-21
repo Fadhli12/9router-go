@@ -235,6 +235,19 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Website:      "https://www.codebuddy.ai",
 		Notice:       &Notice{SignupURL: "https://www.codebuddy.ai"},
 	},
+	"workbuddy": {
+		ID:                "workbuddy",
+		Name:              "WorkBuddy",
+		Alias:             "wb",
+		Category:          CategoryOAuth,
+		Color:             "#1A73E8",
+		Icon:              "smart_toy",
+		AuthModes:         []string{"oauth"},
+		PassthroughModels: true,
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://www.workbuddy.ai",
+		Notice:            &Notice{Text: "Tencent WorkBuddy account sign-in (device flow). Streaming-only gateway; the model catalog is discovered from the account.", SignupURL: "https://www.workbuddy.ai"},
+	},
 	"codebuddy-cn": {
 		ID:           "codebuddy-cn",
 		Name:         "CodeBuddy CN",
@@ -373,6 +386,22 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"llm", "image"},
 		Website:      "https://chatgpt.com/codex",
 		Notice:       &Notice{SignupURL: "https://chatgpt.com/codex"},
+	},
+	// ChatGPT (plan) — "Sign in with ChatGPT" (SIWC). Separate from codex: the
+	// plan quota is spent on the public Responses API, not the Codex backend
+	// (upstream decolua/9router 91c02d64, providers/registry/chatgpt.js).
+	"chatgpt": {
+		ID:                "chatgpt",
+		Name:              "ChatGPT (plan)",
+		Alias:             "cgt",
+		Category:          CategoryOAuth,
+		Color:             "#10A37F",
+		Icon:              "chat",
+		AuthModes:         []string{"oauth"},
+		PassthroughModels: true,
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://chatgpt.com",
+		Notice:            &Notice{Text: "Sign in with your ChatGPT account to use the plan's included usage through the official Responses API. Preview limits apply; this is separate from Codex and ChatGPT Web.", SignupURL: "https://chatgpt.com"},
 	},
 	"qoder-cn": {
 		ID:           "qoder-cn",
@@ -1116,6 +1145,28 @@ var ProviderRegistry = map[string]ProviderMeta{
 		ServiceKinds: []string{"image"},
 		Website:      "https://github.com/comfyanonymous/ComfyUI",
 	},
+	// Command Code Go is the OAuth login for the Command Code CLI:
+	// commandcode.ai's studio hands the CLI an API key (user_...) after a
+	// browser sign-in, and that key dials the CLI's own /v1/generate lane.
+	// It is its own provider entry, separate from `commandcode` (API key on
+	// the /alpha/generate envelope) and `commandcode-goat` (the documented
+	// Provider API), because each product surface has its own wire contract
+	// and none may be aliased onto another (AGENTS.md §3).
+	"commandcode-go": {
+		ID:            "commandcode-go",
+		Name:          "Command Code Go",
+		Alias:         "cmc-go",
+		Category:      CategoryOAuth,
+		AuthType:      "oauth",
+		Color:         "#000000",
+		Icon:          "smart_toy",
+		Priority:      85,
+		AuthModes:     []string{"oauth"},
+		ServiceKinds:  []string{"llm"},
+		Website:       "https://commandcode.ai",
+		Notice:        &Notice{SignupURL: "https://commandcode.ai", APIKeyURL: "https://commandcode.ai/studio"},
+		ModelsFetcher: &Fetcher{URL: "https://api.commandcode.ai/provider/v1/models", Type: "commandcode-all"},
+	},
 	"commandcode": {
 		ID:            "commandcode",
 		Name:          "Command Code",
@@ -1633,7 +1684,8 @@ var ProviderRegistry = map[string]ProviderMeta{
 		Icon:          "terminal",
 		ServiceKinds:  []string{"llm", "image", "video", "embedding"},
 		Website:       "https://opencode.ai/auth",
-		Notice:        &Notice{Text: "OpenCode Go subscription: $5/mo (then 10/mo). Access to Kimi, GLM, Qwen, MiMo, MiniMax models.", APIKeyURL: "https://opencode.ai/auth"},
+		AuthModes:     []string{"oauth", "apikey"},
+		Notice:        &Notice{Text: "OpenCode Go subscription: $5/mo (then 10/mo). Sign in with your OpenCode Console account or paste an API key.", APIKeyURL: "https://opencode.ai/auth"},
 		ModelsFetcher: &Fetcher{URL: "https://opencode.ai/inference/go/v1/models", Type: "opencode-go"},
 	},
 	"opencode-zen": {
@@ -1648,7 +1700,8 @@ var ProviderRegistry = map[string]ProviderMeta{
 		PassthroughModels: true,
 		ServiceKinds:      []string{"llm", "systemone"},
 		Website:           "https://opencode.ai/auth",
-		Notice:            &Notice{Text: "OpenCode Zen PAYG: pay-as-you-go, key from https://opencode.ai/auth. Same models as Zen: paid + free tiers on the fast lane.", APIKeyURL: "https://opencode.ai/auth"},
+		AuthModes:         []string{"oauth", "apikey"},
+		Notice:            &Notice{Text: "OpenCode Zen PAYG: pay-as-you-go. Sign in with your OpenCode Console account or paste a key from https://opencode.ai/auth.", APIKeyURL: "https://opencode.ai/auth"},
 		ModelsFetcher:     &Fetcher{URL: "https://opencode.ai/zen/v1/models", Type: "opencode-free"},
 	},
 	// Open Design OpenDesign Cloud (open-design.ai) / AMR:
@@ -1940,6 +1993,50 @@ var ProviderRegistry = map[string]ProviderMeta{
 		// prefixed id an account has is accepted (upstream passthroughModels).
 		PassthroughModels: true,
 		ModelsFetcher:     &Fetcher{URL: "https://api.orcarouter.ai/v1/models", Type: "openai"},
+	},
+	"totu-ai": {
+		ID:           "totu-ai",
+		Name:         "TOTU AI",
+		Alias:        "totu-ai",
+		Category:     CategoryAPIKey,
+		AuthType:     "apikey",
+		Color:        "#8B5CF6",
+		Icon:         "bolt",
+		ServiceKinds: []string{"llm"},
+		Website:      "https://totu-ai.com",
+		Notice:       &Notice{Text: "OpenAI-compatible NewAPI gateway. Models and credentials are managed through the TOTU AI dashboard; the catalogue is fetched live from the provider.", APIKeyURL: "https://totu-ai.com"},
+		// The catalogue is keyed and the seed list is only a hint, so any
+		// id the account holds is accepted (upstream passthroughModels).
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://totu-ai.com/v1/models", Type: "openai"},
+	},
+	"nodecode": {
+		ID:                "nodecode",
+		Name:              "Nodecode",
+		Alias:             "nodecode",
+		Category:          CategoryAPIKey,
+		AuthType:          "apikey",
+		Color:             "#EF4444",
+		Icon:              "bolt",
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://nodecode.ai/cyber",
+		Notice:            &Notice{Text: "Zero-data-retention OpenAI-compatible API serving Cyber v1 (nodecode-cyber-v1). Live model metadata is fetched from /v1/models.", APIKeyURL: "https://nodecode.ai/account/keys"},
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://api.nodecode.ai/v1/models", Type: "openai"},
+	},
+	"atlara": {
+		ID:                "atlara",
+		Name:              "Atlara",
+		Alias:             "atlara",
+		Category:          CategoryAPIKey,
+		AuthType:          "apikey",
+		Color:             "#6366F1",
+		Icon:              "bolt",
+		ServiceKinds:      []string{"llm"},
+		Website:           "https://atlara.ai",
+		Notice:            &Notice{Text: "Local-first, OpenAI-compatible API serving open models (DeepSeek, GLM, Qwen) plus Claude, GPT and Gemini with one key. Live model list is fetched from /v1/models (needs the key).", APIKeyURL: "https://cloud.atlara.ai"},
+		PassthroughModels: true,
+		ModelsFetcher:     &Fetcher{URL: "https://api.atlara.ai/v1/models", Type: "openai"},
 	},
 	"topaz": {
 		ID:           "topaz",

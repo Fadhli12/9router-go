@@ -2,6 +2,18 @@ package pricing
 
 import "strings"
 
+// LongContextPricing is the per-million-token rate for a model prompt longer
+// than Threshold tokens. It mirrors upstream's per-tier `cost` entry; all
+// fields are $/1M and use the same zero-rate fallbacks as ModelPricing.
+type LongContextPricing struct {
+	Threshold          int
+	InputPer1M         float64
+	OutputPer1M        float64
+	CachedPer1M        float64
+	ReasoningPer1M     float64
+	CacheCreationPer1M float64
+}
+
 // ModelPricing holds the per-million-token rates for a model, in $/1M.
 type ModelPricing struct {
 	InputPer1M         float64
@@ -9,6 +21,9 @@ type ModelPricing struct {
 	CachedPer1M        float64
 	ReasoningPer1M     float64
 	CacheCreationPer1M float64
+	// LongContext is the tier above LongContextPricing.Threshold. nil means
+	// the model has no long-context tier.
+	LongContext *LongContextPricing
 }
 
 // TokenCounts is what the cost formula reads. PromptTokens is cache-INCLUSIVE:
@@ -81,9 +96,38 @@ var CatalogPricingLookup func(provider, model string) (ModelPricing, bool)
 //
 // It reports false when nothing prices the model. Upstream records a cost of 0
 // in that case rather than inventing a rate, and so does CalculateCost.
+// GetPricingForModel resolves the rates for a model, mirroring upstream's
+// chain: an operator price first (LookupUserPricing), then the exact id, then
+// the same resolution on a suffix-stripped base so a catalog-only variant
+// ([1m], -review) still prices the model it is derived from.
 func GetPricingForModel(provider, model string) (ModelPricing, bool) {
 	if model == "" {
 		return ModelPricing{}, false
+	}
+	if p, ok := resolvePricingExact(provider, model); ok {
+		return p, true
+	}
+	stripped := stripPricingSuffix(provider, model)
+	if stripped != model && stripped != "" {
+		if p, ok := resolvePricingExact(provider, stripped); ok {
+			return p, true
+		}
+	}
+	return ModelPricing{}, false
+}
+
+// resolvePricingExact reports the rates a model id maps to with no suffix
+// substitution. The operator's price layer wins over every other source, the
+// synced catalog included (OmniRoute catalogUserPricing.ts: source `user`
+// beats models.dev / LiteLLM / defaults, and GET /v1/models reports it). Then
+// the provider table, the synced catalog, the free namespace, the canonical
+// table, and the pattern table, in that order.
+func resolvePricingExact(provider, model string) (ModelPricing, bool) {
+	// The operator's price layer wins over every other source, the synced
+	// catalog included (OmniRoute catalogUserPricing.ts: source `user`
+	// beats models.dev / LiteLLM / defaults, and GET /v1/models reports it).
+	if p, ok := LookupUserPricing(provider, model); ok {
+		return p, true
 	}
 	if byModel, ok := providerPricing[strings.ToLower(provider)]; ok {
 		if p, ok := byModel[model]; ok {
@@ -118,6 +162,43 @@ func GetPricingForModel(provider, model string) (ModelPricing, bool) {
 		}
 	}
 	return ModelPricing{}, false
+}
+
+// stripPricingSuffix removes a catalog-only suffix from a model id so the
+// static table can price the underlying model. Upstream's getPricingForModel
+// tries the id as given and then its base, so a price that exists for the base
+// must also apply to the variant the client sent.
+//
+//   - a trailing "[1m]" is the long-context variant and is always dropped
+//     before the lookup (case-insensitive, surrounding whitespace trimmed)
+//   - on the codex/cx provider a trailing "-review" is dropped, but not from
+//     "codex-auto-review" (the CLI's own virtual model, not derived from a
+//     base) and not from any id containing "/" (the vendor names a different
+//     provider's review lane)
+//   - "-free"/":free"/"cline-free/" are never stripped: they are the free
+//     namespace and must not inherit a paid rate
+//
+// The result is the id to try next; it equals the input when nothing was
+// stripped.
+func stripPricingSuffix(provider, model string) string {
+	trimmed := strings.TrimSpace(model)
+	// "[1m]" is the long-context variant; strip it case-insensitively and
+	// re-strip after "-review" so "gpt-6-sol[1m]-review" prices as gpt-6-sol.
+	stripExt := func(id string) string {
+		if len(id) >= 4 && strings.EqualFold(id[len(id)-4:], "[1m]") {
+			return strings.TrimSpace(id[:len(id)-4])
+		}
+		return id
+	}
+	base := stripExt(trimmed)
+	if !strings.EqualFold(provider, "codex") && !strings.EqualFold(provider, "cx") {
+		return base
+	}
+	if strings.Contains(base, "/") || base == "codex-auto-review" {
+		return base
+	}
+	base = strings.TrimSuffix(base, "-review")
+	return stripExt(base)
 }
 
 // matchPricingPattern mirrors upstream matchPattern: `*` stands for any run of
@@ -189,28 +270,81 @@ func indexFold(s, substr string) int {
 // input rate applies and then charged separately; a rate left at zero in the
 // table falls back the way upstream does (cached → input, reasoning → output,
 // cache_creation → input).
-func CalculateCost(tokens TokenCounts, p ModelPricing) float64 {
+//
+// A model with a long-context tier bills a prompt longer than its threshold
+// at the tier's rates instead; see longContextPricing.
+// longContextPricing returns the tier that prices a prompt of tokens.PromptTokens,
+// or nil when the model has no long-context tier or the prompt is at or below
+// its threshold. The threshold is exclusive: exactly at it stays on the standard
+// rate. A partial tier fills its missing rates from the standard ones the way
+// upstream's `{ ...pricing, ...longContext }` merge does.
+func longContextPricing(tokens TokenCounts, p ModelPricing) ModelPricing {
+	lc := p.LongContext
+	if lc == nil || lc.Threshold <= 0 || tokens.PromptTokens <= lc.Threshold {
+		return p
+	}
+	merged := p
+	merged.InputPer1M = lc.InputPer1M
+	merged.OutputPer1M = lc.OutputPer1M
+	if lc.CachedPer1M != 0 {
+		merged.CachedPer1M = lc.CachedPer1M
+	} else if p.CachedPer1M > 0 {
+		merged.CachedPer1M = p.CachedPer1M
+	}
+	if lc.ReasoningPer1M != 0 {
+		merged.ReasoningPer1M = lc.ReasoningPer1M
+	} else if p.ReasoningPer1M > 0 {
+		merged.ReasoningPer1M = p.ReasoningPer1M
+	}
+	if lc.CacheCreationPer1M != 0 {
+		merged.CacheCreationPer1M = lc.CacheCreationPer1M
+	} else if p.CacheCreationPer1M > 0 {
+		merged.CacheCreationPer1M = p.CacheCreationPer1M
+	}
+	return merged
+}
+
+// CostBreakdown splits a request's cost the way the formula computes it: the
+// input side (non-cached prompt at the input rate, cached reads and cache
+// writes at their own rates) and the output side (completions and reasoning
+// at the output rate). The wire's cost_details carries the two sides; the
+// ledger carries the total.
+type CostBreakdown struct {
+	PromptCost     float64
+	CompletionCost float64
+}
+
+// CalculateCostBreakdown is CalculateCost's arithmetic, split into the two
+// sides the client-facing cost_details reports. The total accumulates in
+// CalculateCost's historical order, so the ledger's number is bit-identical
+// to what it recorded before the split existed; the sides are their own
+// terms' sums.
+func CalculateCostBreakdown(tokens TokenCounts, p ModelPricing) (CostBreakdown, float64) {
+	p = longContextPricing(tokens, p)
 	nonCachedInput := tokens.PromptTokens - tokens.CachedTokens - tokens.CacheCreationTokens
 	if nonCachedInput < 0 {
 		nonCachedInput = 0
 	}
 
-	cost := float64(nonCachedInput) / 1_000_000 * p.InputPer1M
+	inputTerm := float64(nonCachedInput) / 1_000_000 * p.InputPer1M
+	cachedTerm := 0.0
 	if tokens.CachedTokens > 0 {
 		rate := p.CachedPer1M
 		if rate == 0 {
 			rate = p.InputPer1M
 		}
-		cost += float64(tokens.CachedTokens) / 1_000_000 * rate
+		cachedTerm = float64(tokens.CachedTokens) / 1_000_000 * rate
 	}
-	cost += float64(tokens.CompletionTokens) / 1_000_000 * p.OutputPer1M
+	outputTerm := float64(tokens.CompletionTokens) / 1_000_000 * p.OutputPer1M
+	reasoningTerm := 0.0
 	if tokens.ReasoningTokens > 0 {
 		rate := p.ReasoningPer1M
 		if rate == 0 {
 			rate = p.OutputPer1M
 		}
-		cost += float64(tokens.ReasoningTokens) / 1_000_000 * rate
+		reasoningTerm = float64(tokens.ReasoningTokens) / 1_000_000 * rate
 	}
+	write5mTerm, writeRestTerm := 0.0, 0.0
 	if tokens.CacheCreationTokens > 0 {
 		rate := p.CacheCreationPer1M
 		if rate == 0 {
@@ -222,11 +356,40 @@ func CalculateCost(tokens TokenCounts, p ModelPricing) float64 {
 		}
 		if hourly > 0 {
 			// 2x input over 1.25x input is exactly 1.6x the 5-minute rate.
-			cost += float64(hourly) / 1_000_000 * rate * 8 / 5
+			write5mTerm = float64(hourly) / 1_000_000 * rate * 8 / 5
 		}
-		cost += float64(tokens.CacheCreationTokens-hourly) / 1_000_000 * rate
+		writeRestTerm = float64(tokens.CacheCreationTokens-hourly) / 1_000_000 * rate
 	}
-	return cost
+
+	total := inputTerm
+	total += cachedTerm
+	total += outputTerm
+	total += reasoningTerm
+	total += write5mTerm
+	total += writeRestTerm
+	return CostBreakdown{
+		PromptCost:     inputTerm + cachedTerm + write5mTerm + writeRestTerm,
+		CompletionCost: outputTerm + reasoningTerm,
+	}, total
+}
+
+func CalculateCost(tokens TokenCounts, p ModelPricing) float64 {
+	_, total := CalculateCostBreakdown(tokens, p)
+	return total
+}
+
+// EstimateCostBreakdown resolves the rates for a model and prices a request
+// against them, with the input/output split. ok is false when nothing prices
+// the model: the caller omits the cost fields rather than inventing a rate —
+// upstream records no invented rate either, and a fabricated one is worse
+// than a visible gap.
+func EstimateCostBreakdown(provider, model string, tokens TokenCounts) (CostBreakdown, float64, bool) {
+	p, ok := GetPricingForModel(provider, model)
+	if !ok {
+		return CostBreakdown{}, 0, false
+	}
+	bd, total := CalculateCostBreakdown(tokens, p)
+	return bd, total, true
 }
 
 // EstimateCost resolves the rates for a model and prices a request against them.

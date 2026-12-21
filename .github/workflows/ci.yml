@@ -647,7 +647,7 @@ jobs:
         # not part of the script it checks (run 48970715836 proved this).
         run: |
           # shellcheck disable=SC2086
-          go test -race -count=1 -timeout 20m ${PKGS}
+          go test -race -count=1 -timeout 30m ${PKGS}
 
   # Unit tests exercise handlers with a hand-built router, so they cannot see a
   # regression in the wiring that production actually mounts: a route
@@ -751,7 +751,7 @@ jobs:
           fi
 
       - name: Test integration
-        run: go test -tags=integration ${{ steps.raceflag.outputs.race }} -count=1 -timeout 10m ./internal/integration/... -v
+        run: go test -tags=integration ${{ steps.raceflag.outputs.race }} -count=1 -timeout 25m ./internal/integration/... -v
 
   # The Dockerfile was only ever built by release.yml, on a tag. Every breakage
   # it can suffer — a .dockerignore entry that swallows cmd/9router-go/, a

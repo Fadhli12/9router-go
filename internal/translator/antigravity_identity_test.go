@@ -11,6 +11,26 @@ import (
 // Native request identity (upstream decolua/9router 2ed59a16,
 // open-sse/executors/antigravity.js buildIdeIdentity): requestId and labels
 // describe the same trajectory and step, so they are always built together.
+// Labels ride inside the inner generateContent request beside sessionId; the
+// Cloud Code envelope has no labels field and rejects a top-level one
+// ("Unknown name labels").
+func innerIdentityLabels(t *testing.T, wrapped []byte) map[string]any {
+	t.Helper()
+	var envelope map[string]any
+	if err := json.Unmarshal(wrapped, &envelope); err != nil {
+		t.Fatalf("unmarshal envelope: %v", err)
+	}
+	if _, ok := envelope["labels"]; ok {
+		t.Fatalf("wrapper must not carry top-level labels, got %v", envelope["labels"])
+	}
+	inner := unwrapInnerRequest(t, wrapped)
+	labels, ok := inner["labels"].(map[string]any)
+	if !ok {
+		t.Fatalf("identity labels missing from inner request: %v", inner)
+	}
+	return labels
+}
+
 func TestWrapForAntigravity_NativeIdentityLabels(t *testing.T) {
 	geminiBody := []byte(`{"contents":[{"role":"user","parts":[{"text":"hi"}]},{"role":"model","parts":[{"text":"yo"}]}]}`)
 	wrapped, err := translator.WrapForAntigravity(geminiBody, "proj-1", "gemini-3-flash", "sess-identity")
@@ -22,12 +42,7 @@ func TestWrapForAntigravity_NativeIdentityLabels(t *testing.T) {
 	if err := json.Unmarshal(wrapped, &req); err != nil {
 		t.Fatalf("unmarshal wrapper: %v", err)
 	}
-	inner := unwrapInnerRequest(t, wrapped)
-	labels, ok := inner["labels"].(map[string]any)
-	if !ok {
-		t.Fatalf("native identity labels missing from inner request: %v", inner)
-	}
-
+	labels := innerIdentityLabels(t, wrapped)
 	parts := strings.Split(req.RequestID, "/")
 	if len(parts) != 5 {
 		t.Fatalf("requestId %q not in agent/<conv>/<ts>/<trajectory>/<step> shape", req.RequestID)
@@ -57,11 +72,7 @@ func TestWrapForAntigravity_IdentityLabelsMarkClaudeTurns(t *testing.T) {
 	if err := json.Unmarshal(wrapped, &req); err != nil {
 		t.Fatalf("unmarshal wrapper: %v", err)
 	}
-	inner := unwrapInnerRequest(t, wrapped)
-	labels, ok := inner["labels"].(map[string]any)
-	if !ok {
-		t.Fatalf("native identity labels missing from inner request: %v", inner)
-	}
+	labels := innerIdentityLabels(t, wrapped)
 	// One content: step = 1, so last_step_index is 0 and the id's own
 	// trajectory names the cascade.
 	if got := labels["last_step_index"]; got != "0" {
@@ -77,8 +88,9 @@ func TestWrapForAntigravity_IdentityLabelsMarkClaudeTurns(t *testing.T) {
 	}
 }
 
-// Caller labels are kept; the identity labels win on collision (upstream:
-// transformedRequest.labels = { ...callerLabels, ...identity.labels }).
+// Caller labels are kept inside the inner request; the identity labels win on
+// collision (upstream: transformedRequest.labels = { ...callerLabels,
+// ...identity.labels }).
 func TestWrapForAntigravity_CallerLabelsMergeUnderIdentity(t *testing.T) {
 	geminiBody := []byte(`{"labels":{"client_tag":"keep","trajectory_id":"caller-owned"},"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`)
 	wrapped, err := translator.WrapForAntigravity(geminiBody, "proj-1", "gemini-3-flash", "sess-merge")
@@ -90,16 +102,12 @@ func TestWrapForAntigravity_CallerLabelsMergeUnderIdentity(t *testing.T) {
 	if err := json.Unmarshal(wrapped, &req); err != nil {
 		t.Fatalf("unmarshal wrapper: %v", err)
 	}
-	inner := unwrapInnerRequest(t, wrapped)
-	labels, ok := inner["labels"].(map[string]any)
-	if !ok {
-		t.Fatalf("native identity labels missing from inner request: %v", inner)
+	labels := innerIdentityLabels(t, wrapped)
+	if got := labels["trajectory_id"]; got != strings.Split(req.RequestID, "/")[3] {
+		t.Errorf("labels.trajectory_id = %v, want the identity's trajectory to win on collision", got)
 	}
 	if got := labels["client_tag"]; got != "keep" {
 		t.Errorf("labels.client_tag = %v, want \"keep\" (caller labels survive)", got)
-	}
-	if got := labels["trajectory_id"]; got != strings.Split(req.RequestID, "/")[3] {
-		t.Errorf("labels.trajectory_id = %v, want the identity's trajectory to win on collision", got)
 	}
 }
 
@@ -113,11 +121,7 @@ func TestWrapAntigravityImageRequest_NativeIdentityLabels(t *testing.T) {
 	if err := json.Unmarshal(wrapped, &req); err != nil {
 		t.Fatalf("unmarshal wrapper: %v", err)
 	}
-	inner := unwrapInnerRequest(t, wrapped)
-	labels, ok := inner["labels"].(map[string]any)
-	if !ok {
-		t.Fatalf("native identity labels missing from image inner request: %v", inner)
-	}
+	labels := innerIdentityLabels(t, wrapped)
 	if got := labels["trajectory_id"]; got != strings.Split(req.RequestID, "/")[3] {
 		t.Errorf("labels.trajectory_id = %v, want the requestId's own trajectory", got)
 	}
