@@ -155,13 +155,9 @@ func (h *ChatHandler) forwardRequest(
 	// The Retry-After travels with the 429 so the account's gate can be held
 	// for the window the upstream itself asked for.
 	h.resilienceReportWithRetryAfter(provider, cfg, resp.StatusCode, resp.Header.Get("Retry-After"))
-	// #2927: Reserve's contract holds the account slot for the duration of the
-	// request. For a stream that is when the relay ends, not when headers
-	// arrive — the generation runs on — so the slot releases when
-	// forwardRequest returns; a long stream holds its account slot, which is
-	// the documented tradeoff the concurrency cap exists to enforce.
-	// Registered before the body closer below, it runs after it: the response
-	// is fully consumed before the slot frees.
+	// #2927: Ordinary streams hold their slot until the relay returns, even
+	// if a watchdog has already closed the body. Register the release before
+	// body cleanup so it runs last.
 	if isStream {
 		defer release()
 	} else {
@@ -211,6 +207,10 @@ func (h *ChatHandler) forwardRequest(
 		if resilience.StreamRecoveryEnabled() {
 			wireBody := body
 			relay = internalproxy.NewRecoverableStream(ctx, relay, func() (io.ReadCloser, error) {
+				// Recovery has closed the failed body. Release the original slot
+				// now so the reopen cannot queue behind itself. The release is
+				// idempotent; subsequent attempts release via their body Close.
+				release()
 				// #2936: a reopen is a fresh upstream dial, so it passes the
 				// same admission control as the original request; the slot
 				// rides the returned body's Close. A refusal (breaker open or

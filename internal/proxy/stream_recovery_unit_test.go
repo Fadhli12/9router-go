@@ -90,6 +90,9 @@ func TestRecoverableStreamRetriesOnTruncationAndSurvivesClose(t *testing.T) {
 	src := &replayReader{chunks: [][]byte{[]byte("data: {\"partial\":true}\n\n")}}
 	reopen := func() (io.ReadCloser, error) {
 		attempt++
+		if src.closes != 1 {
+			t.Fatalf("original body closed %d times before reopen, want 1", src.closes)
+		}
 		if attempt == 1 {
 			// The retry truncates too but carries a terminal marker, so it
 			// releases instead of spending another attempt.
@@ -135,11 +138,120 @@ func TestRecoverableStreamGivesUpAfterBudget(t *testing.T) {
 	}
 }
 
+func TestRecoverableStreamCloseUnblocksReadWithoutReopen(t *testing.T) {
+	reading := make(chan struct{})
+	closed := make(chan struct{})
+	src := recoveryTestBody{
+		read: func([]byte) (int, error) {
+			close(reading)
+			select {
+			case <-closed:
+				return 0, io.ErrUnexpectedEOF
+			case <-t.Context().Done():
+				return 0, t.Context().Err()
+			}
+		},
+		close: func() error {
+			close(closed)
+			return nil
+		},
+	}
+	s := NewRecoverableStream(t.Context(), src, func() (io.ReadCloser, error) {
+		t.Error("closed stream tried to reopen")
+		return nil, nil
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.Read(make([]byte, 1))
+	}()
+	waitForRecoverySignal(t, reading, "blocked read")
+	closeRecoverableStream(t, s)
+	waitForRecoverySignal(t, done, "read completion")
+	if err := s.Close(); err != nil {
+		t.Errorf("second close: %v", err)
+	}
+}
+
+func TestRecoverableStreamCloseDisposesLateReopen(t *testing.T) {
+	reopening := make(chan struct{})
+	finishReopen := make(chan struct{})
+	defer close(finishReopen)
+	replacementClosed := make(chan struct{})
+	src := &replayReader{}
+	s := NewRecoverableStream(t.Context(), src, func() (io.ReadCloser, error) {
+		close(reopening)
+		<-finishReopen
+		return recoveryTestBody{
+			read: func([]byte) (int, error) {
+				t.Error("late replacement was read")
+				return 0, io.EOF
+			},
+			close: func() error {
+				close(replacementClosed)
+				return nil
+			},
+		}, nil
+	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = s.Read(make([]byte, 1))
+	}()
+	waitForRecoverySignal(t, reopening, "reopen start")
+	closeRecoverableStream(t, s)
+	finishReopen <- struct{}{}
+	waitForRecoverySignal(t, done, "read completion")
+	select {
+	case <-replacementClosed:
+	default:
+		t.Error("late replacement was not closed")
+	}
+	if src.closes != 1 {
+		t.Errorf("original body closed %d times, want 1", src.closes)
+	}
+}
+
+type recoveryTestBody struct {
+	read  func([]byte) (int, error)
+	close func() error
+}
+
+func (b recoveryTestBody) Read(p []byte) (int, error) {
+	return b.read(p)
+}
+
+func (b recoveryTestBody) Close() error {
+	return b.close()
+}
+
+func closeRecoverableStream(t *testing.T, s *RecoverableStream) {
+	t.Helper()
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		if err := s.Close(); err != nil {
+			t.Errorf("close: %v", err)
+		}
+	}()
+	waitForRecoverySignal(t, closed, "close completion")
+}
+
+func waitForRecoverySignal(t *testing.T, ch <-chan struct{}, stage string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s", stage)
+	}
+}
+
 // replayReader serves each chunk once, then EOF — a reader that returns
 // data+EOF on separate calls the way a socket does.
 type replayReader struct {
 	chunks [][]byte
 	i      int
+	closes int
 }
 
 func (r *replayReader) Read(p []byte) (int, error) {
@@ -151,7 +263,10 @@ func (r *replayReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *replayReader) Close() error { return nil }
+func (r *replayReader) Close() error {
+	r.closes++
+	return nil
+}
 
 func TestTrimContinuationOverlap(t *testing.T) {
 	suffix, overlap := trimContinuationOverlap("The quick brown fox", "quick brown fox jumps")

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -110,8 +111,8 @@ func (h *HoldbackBuffer) PeekBuffered() []byte {
 // Committed reports whether the opening window has been released.
 func (h *HoldbackBuffer) Committed() bool { return h.committed }
 
-// ReopenStream opens a fresh upstream body for the same request; a nil body
-// with an error means the re-open failed and the recovery must give up.
+// ReopenStream opens a fresh upstream body for the same request, after the
+// failed body has closed. An error means recovery must give up.
 type ReopenStream func() (io.ReadCloser, error)
 
 // RecoverableStream wraps an upstream SSE body so a truncation that happens
@@ -122,9 +123,15 @@ type ReopenStream func() (io.ReadCloser, error)
 // failure, an exhausted budget, a client hangup — propagates unchanged, so the
 // failure mode with the feature off is byte for byte today's.
 type RecoverableStream struct {
-	ctx      context.Context
-	current  io.ReadCloser
-	reopen   ReopenStream
+	ctx    context.Context
+	reopen ReopenStream
+
+	mu      sync.Mutex // guards body ownership and closed; never held across I/O
+	current io.ReadCloser
+	closed  bool
+
+	// Only the reader touches these fields. The watchdog can call Close while
+	// Read is blocked, but it never changes the reader's state.
 	holdback *HoldbackBuffer
 	out      []byte
 	scratch  []byte
@@ -162,7 +169,11 @@ func (s *RecoverableStream) Read(p []byte) (int, error) {
 // fill reads one chunk from the current upstream and decides: hold, commit,
 // or retry. It returns an error only when nothing was buffered.
 func (s *RecoverableStream) fill() error {
-	n, err := s.current.Read(s.scratch)
+	body := s.currentBody()
+	if body == nil {
+		return io.EOF
+	}
+	n, err := body.Read(s.scratch)
 	if n > 0 {
 		s.out = append(s.out, s.holdback.Push(s.scratch[:n])...)
 	}
@@ -199,25 +210,76 @@ func (s *RecoverableStream) tryReopen() bool {
 	if s.retries >= StreamRecoveryMaxEarlyRetries || s.ctx.Err() != nil {
 		return false
 	}
+	// Close the failed attempt before dialing again. Its body may hold the
+	// account's only semaphore slot until Close returns.
+	failed := s.detachBody(false)
+	if failed == nil {
+		return false
+	}
+	_ = failed.Close()
+	if s.isClosed() || s.ctx.Err() != nil {
+		return false
+	}
 	next, err := s.reopen()
 	if err != nil || next == nil {
+		if next != nil {
+			_ = next.Close()
+		}
 		log.Info("stream", "stream recovery: reopen failed", "attempt", s.retries+1)
+		return false
+	}
+	if !s.installBody(next) {
+		// Close won while the reopen was in flight. The reader still owns
+		// the replacement and must close it (including its admission slot).
+		_ = next.Close()
 		return false
 	}
 	s.retries++
 	log.Info("stream", "stream recovery: retrying truncated stream", "attempt", s.retries)
-	_ = s.current.Close()
-	s.current = next
 	s.holdback.Discard()
 	return true
 }
 
-// Close releases the current upstream body.
+// Close stops recovery and releases the current upstream body. It can run
+// concurrently with Read, including while the reader is replacing a body.
 func (s *RecoverableStream) Close() error {
-	if s.current == nil {
-		return nil
+	if body := s.detachBody(true); body != nil {
+		return body.Close()
 	}
-	return s.current.Close()
+	return nil
+}
+
+func (s *RecoverableStream) currentBody() io.ReadCloser {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.current
+}
+
+func (s *RecoverableStream) detachBody(closing bool) io.ReadCloser {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if closing {
+		s.closed = true
+	}
+	body := s.current
+	s.current = nil
+	return body
+}
+
+func (s *RecoverableStream) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *RecoverableStream) installBody(body io.ReadCloser) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.current = body
+	return true
 }
 
 // hasTerminalSSEMarker reports whether the buffered opening window carries a
