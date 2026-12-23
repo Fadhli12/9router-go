@@ -214,13 +214,14 @@ func (e *Env) AddConnectionWithPriority(t *testing.T, id, provider, name string,
 }
 
 // AddCombo stores a combo whose members are provider/model entries.
+// It leaves strategy selection to the fixture's existing settings or defaults.
 func (e *Env) AddCombo(t *testing.T, id, name string, models []string) {
 	t.Helper()
 	encoded, err := json.Marshal(models)
 	if err != nil {
 		t.Fatalf("encode combo models: %v", err)
 	}
-	if err := e.Repo.CreateCombo(id, name, "llm", string(encoded), "fallback", ""); err != nil {
+	if err := e.Repo.CreateCombo(id, name, "llm", string(encoded), "", ""); err != nil {
 		t.Fatalf("create combo %s: %v", name, err)
 	}
 }

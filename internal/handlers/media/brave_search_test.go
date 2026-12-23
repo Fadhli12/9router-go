@@ -227,7 +227,7 @@ func TestHandleSearch_BraveInComboSendsQueryParams(t *testing.T) {
 		t.Fatalf("create combos table: %v", err)
 	}
 	repo := db.NewRepo(database)
-	if err := repo.CreateCombo("search-combo", "search-combo", "webSearch", `["brave-search/search"]`, "fallback", ""); err != nil {
+	if err := repo.CreateCombo("search-combo", "search-combo", "webSearch", `["brave-search/search"]`, "", ""); err != nil {
 		t.Fatalf("seed combo: %v", err)
 	}
 

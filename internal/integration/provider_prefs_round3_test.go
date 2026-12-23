@@ -95,8 +95,8 @@ func TestProviderPreferencesOrderBeatsTheComboStrategy(t *testing.T) {
 	env.AddConnection(t, "conn-deepseek", "deepseek", "DeepSeek Account", deepseek, "sk-deepseek")
 	env.AddConnection(t, "conn-groq", "groq", "Groq Account", groq, "sk-groq")
 
-	// Round-robin directly (AddCombo hardcodes fallback): the strategy's
-	// own ranking is applied before the steer's reorder.
+	// Set round-robin explicitly: the strategy's own ranking is applied before
+	// the request's provider order.
 	encoded, err := json.Marshal([]string{"deepseek/deepseek-chat", "groq/llama-3.3-70b-versatile"})
 	if err != nil {
 		t.Fatalf("encode combo models: %v", err)

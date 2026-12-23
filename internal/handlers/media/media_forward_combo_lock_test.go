@@ -55,7 +55,7 @@ func TestHandleImagesComboLocksFailingSeat(t *testing.T) {
 	}
 
 	repo := db.NewRepo(database)
-	if err := repo.CreateCombo("combo-img", "combo-img", "image", `["openai/dall-e-3","acme/pic-v2"]`, "fallback", ""); err != nil {
+	if err := repo.CreateCombo("combo-img", "combo-img", "image", `["openai/dall-e-3","acme/pic-v2"]`, "", ""); err != nil {
 		t.Fatalf("seed combo: %v", err)
 	}
 	seedJSONMediaConn(t, database, "conn-combo-a", "openai", "sk-combo-a", upstream.URL+"/v1/chat/completions", 1)

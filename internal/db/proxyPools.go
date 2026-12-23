@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	json "encoding/json/v2"
+	"errors"
 	"fmt"
 	"net/url"
 	"strings"
@@ -79,7 +80,12 @@ func IsEdgeRelayURL(rawURL string) bool {
 	return strings.HasSuffix(strings.ToLower(u.Path), "/.netlify/functions/relay")
 }
 
-var proxyPoolCache sync.Map // map[string]*ProxyPool
+type cachedProxyPool struct {
+	data string
+	pool *ProxyPool
+}
+
+var proxyPoolCache sync.Map // map[string]*cachedProxyPool
 
 // invalidateActivePoolIDs drops this Repo's rotation candidate cache. It
 // stores a typed nil pointer rather than a nil slice: a nil slice asserts to
@@ -89,13 +95,21 @@ func (r *Repo) invalidateActivePoolIDs() {
 }
 
 // GetProxyPool reads a proxy pool from the proxyPools table.
+//
+// Always read the row: other processes can edit, disable, or delete it
+// without invalidating this process's cache. When data and isActive match,
+// reuse the parsed pool and its round-robin cursor without decoding JSON.
 func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
+	cached, _ := proxyPoolCache.Load(poolID)
 	var data string
 	var isActive any
 	err := r.db.QueryRow(
 		`SELECT data, isActive FROM proxyPools WHERE id = ?`, poolID,
 	).Scan(&data, &isActive)
 	if err != nil {
+		if cached != nil && errors.Is(err, sql.ErrNoRows) {
+			proxyPoolCache.CompareAndDelete(poolID, cached)
+		}
 		return nil, fmt.Errorf("proxy pool %s: %w", poolID, err)
 	}
 	var active bool
@@ -110,6 +124,38 @@ func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
 		return nil, fmt.Errorf("proxy pool %s: unsupported isActive type %T", poolID, isActive)
 	}
 
+	if previous := matchingCachedProxyPool(cached, data, active); previous != nil {
+		return previous, nil
+	}
+
+	pool, err := parseProxyPool(poolID, data, active)
+	if err != nil {
+		return nil, err
+	}
+	entry := &cachedProxyPool{data: data, pool: pool}
+	if cached == nil {
+		actual, _ := proxyPoolCache.LoadOrStore(poolID, entry)
+		if previous := matchingCachedProxyPool(actual, data, active); previous != nil {
+			return previous, nil
+		}
+	} else if !proxyPoolCache.CompareAndSwap(poolID, cached, entry) {
+		// A concurrent update won. Reuse its cursor only if the row matches.
+		actual, _ := proxyPoolCache.Load(poolID)
+		if previous := matchingCachedProxyPool(actual, data, active); previous != nil {
+			return previous, nil
+		}
+	}
+	return pool, nil
+}
+
+func matchingCachedProxyPool(value any, data string, active bool) *ProxyPool {
+	if entry, ok := value.(*cachedProxyPool); ok && entry.data == data && entry.pool.IsActive == active {
+		return entry.pool
+	}
+	return nil
+}
+
+func parseProxyPool(poolID, data string, active bool) (*ProxyPool, error) {
 	var raw map[string]any
 	if err := json.Unmarshal([]byte(data), &raw); err != nil {
 		return nil, fmt.Errorf("parse pool data: %w", err)
@@ -148,18 +194,6 @@ func (r *Repo) GetProxyPool(poolID string) (*ProxyPool, error) {
 		pool.Strategy = "round-robin"
 	}
 
-	if cached, ok := proxyPoolCache.Load(poolID); ok {
-		if pool, ok := cached.(*ProxyPool); ok {
-			return pool, nil
-		}
-	}
-	// Store the freshly-read pool. If another goroutine won the race, return
-	// its value instead of overwriting — never mutate a value in the cache,
-	// since concurrent readers use it lock-free via NextURL.
-	actual, _ := proxyPoolCache.LoadOrStore(poolID, pool)
-	if pool, ok := actual.(*ProxyPool); ok {
-		return pool, nil
-	}
 	return pool, nil
 }
 
@@ -376,68 +410,158 @@ func (r *Repo) DeleteProxyPool(id string) error {
 	return err
 }
 
-// UpdateProxyPool updates a proxy pool's data, isActive, and testStatus.
-func (r *Repo) UpdateProxyPool(id string, updates map[string]any) error {
-	var dataStr string
-	var isActive any
-	var testStatus string
-	err := r.db.QueryRow(`SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`, id).Scan(&dataStr, &isActive, &testStatus)
+// proxyPoolWriteMu serialises the proxyPools read-modify-write cycle between
+// the goroutines of one process. The row's data column is one JSON blob that
+// the operator's PUT, the background health check and the pool test endpoint
+// all read, merge into and write back, so two writers that interleave silently
+// drop each other's fields. updateProxyPoolRow adds the database-level lock
+// that makes the serialisation hold across the processes sharing the database.
+var proxyPoolWriteMu sync.Mutex
+
+// poolRowExecutor is the statement surface shared by *sql.Conn and *sql.Tx, so
+// one read-merge-write body runs under either engine's lock.
+type poolRowExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// proxyPoolRowState carries the row columns a merge may change from the read
+// into the UPDATE. isActive is kept as 0/1 and written back as a bool, which
+// both engines accept for the column's declared type.
+type proxyPoolRowState struct {
+	isActiveInt int
+	testStatus  string
+}
+
+// updateProxyPoolRow runs one read-merge-write cycle for a proxy pool row: it
+// reads data, isActive and testStatus, hands them to updates for merging, and
+// writes the row back. The whole cycle runs under proxyPoolWriteMu plus a
+// database-level lock, so a writer in another process cannot read the row
+// between this writer's read and its write.
+//
+// On SQLite the lock is BEGIN IMMEDIATE, taken before the row is read — a
+// deferred transaction would only take the write lock at the UPDATE, leaving
+// the read-merge window open. On PostgreSQL the row is selected FOR UPDATE
+// inside the transaction, so a concurrent writer's commit re-reads the row
+// this transaction is about to overwrite.
+func (r *Repo) updateProxyPoolRow(id string, updates func(data map[string]any, row *proxyPoolRowState)) error {
+	proxyPoolWriteMu.Lock()
+	defer proxyPoolWriteMu.Unlock()
+
+	ctx := context.Background()
+	if engineOf(r.db) == EnginePostgres {
+		tx, err := r.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("update proxy pool %s: begin: %w", id, err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if err := mergeProxyPoolRow(ctx, tx, proxyPoolRowSelect+" FOR UPDATE", id, updates); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("update proxy pool %s: commit: %w", id, err)
+		}
+		return nil
+	}
+
+	conn, err := r.db.Conn(ctx)
 	if err != nil {
+		return fmt.Errorf("update proxy pool %s: acquire connection: %w", id, err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("update proxy pool %s: begin: %w", id, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
+		}
+	}()
+	if err := mergeProxyPoolRow(ctx, conn, proxyPoolRowSelect, id, updates); err != nil {
 		return err
 	}
-	isActiveInt := scanBoolAsInt(isActive)
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return fmt.Errorf("update proxy pool %s: commit: %w", id, err)
+	}
+	committed = true
+	return nil
+}
+
+// proxyPoolRowSelect reads the three columns every proxyPools merge needs.
+const proxyPoolRowSelect = `SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`
+
+// mergeProxyPoolRow reads the row on ex, applies updates, and writes the row
+// back on the same executor, so the read and the write share one database-level
+// lock. A row that cannot be read or parsed is not replaced: the merge would
+// write back only its own fields and drop everything else the row carried.
+func mergeProxyPoolRow(ctx context.Context, ex poolRowExecutor, selectSQL, id string, updates func(data map[string]any, row *proxyPoolRowState)) error {
+	var row proxyPoolRowState
+	var dataStr string
+	var isActive any
+	if err := ex.QueryRowContext(ctx, selectSQL, id).Scan(&dataStr, &isActive, &row.testStatus); err != nil {
+		return fmt.Errorf("read proxy pool %s: %w", id, err)
+	}
+	row.isActiveInt = scanBoolAsInt(isActive)
 	var existing map[string]any
-	_ = json.Unmarshal([]byte(dataStr), &existing)
+	if err := json.Unmarshal([]byte(dataStr), &existing); err != nil {
+		return fmt.Errorf("parse pool %s data: %w", id, err)
+	}
 	if existing == nil {
 		existing = make(map[string]any)
 	}
-	for k, v := range updates {
-		if k == "isActive" {
-			if b, ok := v.(bool); ok {
-				if b {
-					isActiveInt = 1
-				} else {
-					isActiveInt = 0
-				}
-			}
-		} else if k == "testStatus" {
-			if s, ok := v.(string); ok {
-				testStatus = s
-			}
-		} else if k != "id" && k != "createdAt" && k != "updatedAt" {
-			existing[k] = v
-		}
+	updates(existing, &row)
+	dataBytes, err := json.Marshal(existing)
+	if err != nil {
+		return fmt.Errorf("marshal pool %s data: %w", id, err)
 	}
-	updatedBytes, _ := json.Marshal(existing)
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = r.db.Exec(`UPDATE proxyPools SET data = ?, isActive = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
-		string(updatedBytes), isActiveInt != 0, testStatus, now, id)
+	if _, err := ex.ExecContext(ctx,
+		`UPDATE proxyPools SET data = ?, isActive = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
+		string(dataBytes), row.isActiveInt != 0, row.testStatus, now, id,
+	); err != nil {
+		return fmt.Errorf("write proxy pool %s: %w", id, err)
+	}
+	return nil
+}
+
+// UpdateProxyPool updates a proxy pool's data, isActive, and testStatus. The
+// read-merge-write runs as one transaction so a concurrent status write cannot
+// erase the operator's fields, and vice versa.
+func (r *Repo) UpdateProxyPool(id string, updates map[string]any) error {
+	err := r.updateProxyPoolRow(id, func(existing map[string]any, row *proxyPoolRowState) {
+		for k, v := range updates {
+			if k == "isActive" {
+				if b, ok := v.(bool); ok {
+					if b {
+						row.isActiveInt = 1
+					} else {
+						row.isActiveInt = 0
+					}
+				}
+			} else if k == "testStatus" {
+				if s, ok := v.(string); ok {
+					row.testStatus = s
+				}
+			} else if k != "id" && k != "createdAt" && k != "updatedAt" {
+				existing[k] = v
+			}
+		}
+	})
 	proxyPoolCache.Delete(id)
 	r.invalidateActivePoolIDs()
 	return err
 }
 
-// SetProxyPoolStatus updates only testStatus and lastTestedAt on a pool.
+// SetProxyPoolStatus updates only testStatus and lastTestedAt on a pool. The
+// read-merge-write runs as one transaction so the status write cannot erase a
+// field the operator saved while the test was running.
 func (r *Repo) SetProxyPoolStatus(id string, status string, latencyMs int64) error {
-	var dataStr string
-	var isActive any
-	var currentStatus string
-	err := r.db.QueryRow(`SELECT data, isActive, testStatus FROM proxyPools WHERE id = ?`, id).Scan(&dataStr, &isActive, &currentStatus)
-	if err != nil {
-		return err
-	}
-	_ = isActive
-	var existing map[string]any
-	_ = json.Unmarshal([]byte(dataStr), &existing)
-	if existing == nil {
-		existing = make(map[string]any)
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	existing["lastTestedAt"] = now
-	existing["latency"] = latencyMs
-	updatedBytes, _ := json.Marshal(existing)
-	_, err = r.db.Exec(`UPDATE proxyPools SET data = ?, testStatus = ?, updatedAt = ? WHERE id = ?`,
-		string(updatedBytes), status, now, id)
+	err := r.updateProxyPoolRow(id, func(existing map[string]any, row *proxyPoolRowState) {
+		existing["lastTestedAt"] = time.Now().UTC().Format(time.RFC3339)
+		existing["latency"] = latencyMs
+		row.testStatus = status
+	})
 	proxyPoolCache.Delete(id)
 	return err
 }

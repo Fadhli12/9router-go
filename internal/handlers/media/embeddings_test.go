@@ -68,6 +68,10 @@ func setupEmbeddingsTestDB(t *testing.T) (*sql.DB, func()) {
 			createdAt TEXT NOT NULL,
 			updatedAt TEXT NOT NULL
 		)`,
+		`CREATE TABLE settings (
+			id INTEGER PRIMARY KEY CHECK (id = 1),
+			data TEXT NOT NULL
+		)`,
 		`CREATE TABLE kv (
 			scope TEXT NOT NULL,
 			key TEXT NOT NULL,

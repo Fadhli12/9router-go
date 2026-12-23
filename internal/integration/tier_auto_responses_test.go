@@ -27,7 +27,7 @@ func TestTierAutoResponsesNativeParentSelectsChatChild(t *testing.T) {
 	if err != nil || stored == nil || !strings.Contains(stored.Data, native.URL+"/responses") {
 		t.Fatalf("native fake URL not persisted: %v %+v", err, stored)
 	}
-	if err := probe.env.Repo.UpdateCombo("combo-parent", tierParentCombo, "llm", `["codex/gpt-5.1-codex","deepseek/deepseek-chat"]`, "fallback", ""); err != nil {
+	if err := probe.env.Repo.UpdateCombo("combo-parent", tierParentCombo, "llm", `["codex/gpt-5.1-codex","deepseek/deepseek-chat"]`, "", ""); err != nil {
 		t.Fatalf("put native member first: %v", err)
 	}
 	const marker = "NATIVE_PARENT_CHAT_CHILD_MARKER"

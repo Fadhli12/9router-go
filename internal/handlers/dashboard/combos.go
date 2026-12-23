@@ -101,9 +101,6 @@ func (h *DashboardHandler) HandleCreateCombo(w http.ResponseWriter, r *http.Requ
 	if req.ID == "" {
 		req.ID = uuid.New().String()
 	}
-	if req.Strategy == "" {
-		req.Strategy = "fallback"
-	}
 
 	modelsJSON := "[]"
 	modelIDs, ok := normalizeComboModelIDs(req.Models)
@@ -231,10 +228,6 @@ func (h *DashboardHandler) HandleUpdateCombo(w http.ResponseWriter, r *http.Requ
 		}
 		modelsJSON = string(encoded)
 	}
-	strategy := req.Strategy
-	if strategy == "" {
-		strategy = existing.Strategy
-	}
 	// The rules are validated before anything is written.
 	rulesJSON, hasRules, code, msg := decodeComboRules(req.MatchRules)
 	if code != "" {
@@ -294,7 +287,7 @@ func (h *DashboardHandler) HandleUpdateCombo(w http.ResponseWriter, r *http.Requ
 	if name != existing.Name && h.guardNameCollision(w, nsCombo, name) {
 		return
 	}
-	if err := h.Repo.UpdateCombo(id, name, kind, modelsJSON, strategy, req.CustomPrompt); err != nil {
+	if err := h.Repo.UpdateCombo(id, name, kind, modelsJSON, req.Strategy, req.CustomPrompt); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}

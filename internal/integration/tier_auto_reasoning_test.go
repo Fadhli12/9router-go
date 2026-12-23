@@ -309,7 +309,7 @@ func newAuditReasonClaudeEnv(t *testing.T, classifier http.HandlerFunc) (*tierPr
 	// provider before tier selection, so the parent itself must resolve to the
 	// Claude-serving provider for this lane to be the native one.
 	if err := probe.env.Repo.UpdateCombo("combo-parent", tierParentCombo, "llm",
-		`["minimax-code/MiniMax-M3"]`, "fallback", ""); err != nil {
+		`["minimax-code/MiniMax-M3"]`, "", ""); err != nil {
 		t.Fatalf("point the parent at the Claude upstream: %v", err)
 	}
 	return probe, upstream

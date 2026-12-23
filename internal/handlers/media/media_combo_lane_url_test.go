@@ -61,7 +61,7 @@ func TestHandleAudioSpeechComboUsesNormalizedLaneURL(t *testing.T) {
 	}
 
 	repo := db.NewRepo(database)
-	if err := repo.CreateCombo("tts-combo", "tts-combo", "audioSpeech", `["openai/tts-1"]`, "fallback", ""); err != nil {
+	if err := repo.CreateCombo("tts-combo", "tts-combo", "audioSpeech", `["openai/tts-1"]`, "", ""); err != nil {
 		t.Fatalf("seed combo: %v", err)
 	}
 

@@ -236,8 +236,12 @@ func (r *Repo) GetVariant(ctx context.Context, name string) (*JailbreakVariant, 
 }
 
 func (r *Repo) variantByName(ctx context.Context, name string) (*JailbreakVariant, error) {
+	return readVariantByName(ctx, r.db, name)
+}
+
+func readVariantByName(ctx context.Context, w settingsWrite, name string) (*JailbreakVariant, error) {
 	var raw string
-	err := r.db.QueryRowContext(ctx,
+	err := w.QueryRowContext(ctx,
 		`SELECT value FROM kv WHERE scope = ? AND key = ? LIMIT 1`,
 		jailbreakVariantScope, name,
 	).Scan(&raw)

@@ -29,7 +29,7 @@ func TestHandleImagesComboDispatchesUcWebLane(t *testing.T) {
 	}
 
 	repo := db.NewRepo(database)
-	if err := repo.CreateCombo("uc-combo", "uc-combo", "image", `["uc-web/not-a-model"]`, "fallback", ""); err != nil {
+	if err := repo.CreateCombo("uc-combo", "uc-combo", "image", `["uc-web/not-a-model"]`, "", ""); err != nil {
 		t.Fatalf("seed combo: %v", err)
 	}
 

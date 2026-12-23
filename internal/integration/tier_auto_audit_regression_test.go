@@ -220,8 +220,9 @@ func TestTierAutoIncompleteCapabilityScanIsRefusedOnEveryEndpoint(t *testing.T) 
 // answered 403 before the child was ever resolved.
 func TestTierAutoMessagesDefersProviderSeatGateToSelectedChild(t *testing.T) {
 	probe := newTierProbe(t, tierReplyResponder("low"))
+	// Change the parent pool without replacing its configured tier-auto strategy.
 	if err := probe.env.Repo.UpdateCombo("combo-parent", tierParentCombo, "llm",
-		`["deepseek/deepseek-chat"]`, "fallback", ""); err != nil {
+		`["deepseek/deepseek-chat"]`, "", ""); err != nil {
 		t.Fatalf("UpdateCombo parent: %v", err)
 	}
 	if err := probe.env.Repo.UpdateCombo("combo-low", tierLowCombo, "llm",

@@ -110,7 +110,7 @@ func TestDashboard_HandleGetRTKFilters(t *testing.T) {
 	for _, f := range res.Filters {
 		found[f.ID] = true
 	}
-	for _, id := range []string{"ping", "build-go", "build-cpp", "build-ninja", "test-coverage", "kubectl-logs", "hexdump", "devserver-requests", "npm-ls"} {
+	for _, id := range []string{"ping", "build-go", "build-cpp", "build-ninja", "test-coverage", "kubectl-logs", "hexdump", "devserver-requests", "npm-ls", "docker-compose"} {
 		if !found[id] {
 			t.Errorf("%s filter missing from the RTK filter catalog", id)
 		}

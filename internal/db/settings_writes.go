@@ -34,6 +34,14 @@ type settingsWrite interface {
 // replaced: the merge would write back only its own keys and drop everything
 // else the operator had set.
 func (r *Repo) updateSettings(merge func(existing map[string]any) error) error {
+	return r.withSettingsWrite(func(ctx context.Context, w settingsWrite) error {
+		return writeSettingsMerged(ctx, w, merge)
+	})
+}
+
+// withSettingsWrite also lets a writer update related rows in the same
+// transaction as its settings merge. All SQL must use the supplied executor.
+func (r *Repo) withSettingsWrite(write func(context.Context, settingsWrite) error) error {
 	settingsWriteMu.Lock()
 	defer settingsWriteMu.Unlock()
 
@@ -53,7 +61,7 @@ func (r *Repo) updateSettings(merge func(existing map[string]any) error) error {
 		if _, err := tx.ExecContext(ctx, `LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE`); err != nil {
 			return fmt.Errorf("update settings: lock table: %w", err)
 		}
-		if err := writeSettingsMerged(ctx, tx, merge); err != nil {
+		if err := write(ctx, tx); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -77,7 +85,7 @@ func (r *Repo) updateSettings(merge func(existing map[string]any) error) error {
 			_, _ = conn.ExecContext(context.Background(), "ROLLBACK")
 		}
 	}()
-	if err := writeSettingsMerged(ctx, conn, merge); err != nil {
+	if err := write(ctx, conn); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
@@ -165,54 +173,73 @@ func (r *Repo) SetProviderStrategy(provider string, strat ProviderStrategy) erro
 	})
 }
 
-// SetComboStrategy updates or sets the routing strategy for a combo without clobbering other settings.
+// SetComboStrategy merges routing settings without clobbering other fields.
+// An omitted strategy leaves the override unchanged; "inherit" clears it.
 func (r *Repo) SetComboStrategy(comboName string, strat ComboStrategy) error {
 	return r.updateSettings(func(existing map[string]any) error {
-		currentMap, _ := existing["comboStrategies"].(map[string]any)
-		if currentMap == nil {
-			currentMap = make(map[string]any)
-		}
-
-		entry := map[string]any{}
-		if existingEntry, ok := currentMap[comboName].(map[string]any); ok {
-			for ek, ev := range existingEntry {
-				entry[ek] = ev
-			}
-		}
-
-		if strat.Strategy != "" {
-			entry["strategy"] = strat.Strategy
-			entry["fallbackStrategy"] = strat.Strategy
-		}
-		if strat.StickyLimit > 0 {
-			entry["stickyLimit"] = strat.StickyLimit
-			entry["stickyRoundRobinLimit"] = strat.StickyLimit
-		}
-		if strat.JudgeModel != "" {
-			entry["judgeModel"] = strat.JudgeModel
-		}
-		if strat.FirstTokenTimeoutMs > 0 {
-			entry["firstTokenTimeoutMs"] = strat.FirstTokenTimeoutMs
-		}
-		if len(strat.FallbackCombos) > 0 {
-			entry["fallbackCombos"] = strat.FallbackCombos
-		}
-		if strat.ContextWindowMode != "" {
-			entry["contextWindowMode"] = strat.ContextWindowMode
-		}
-		if strat.ContextWindow > 0 {
-			entry["contextWindow"] = strat.ContextWindow
-		}
-
-		if strat.Strategy == "fallback" && strat.JudgeModel == "" && len(strat.FallbackCombos) == 0 && len(entry) <= 2 {
-			delete(currentMap, comboName)
-		} else {
-			currentMap[comboName] = entry
-		}
-
-		existing["comboStrategies"] = currentMap
+		mergeComboStrategy(existing, comboName, strat)
 		return nil
 	})
+}
+
+func mergeComboStrategy(existing map[string]any, comboName string, strat ComboStrategy) {
+	currentMap, _ := existing["comboStrategies"].(map[string]any)
+	if currentMap == nil {
+		currentMap = make(map[string]any)
+	}
+	entry, _ := currentMap[comboName].(map[string]any)
+	if entry == nil {
+		entry = make(map[string]any)
+	}
+
+	if strat.Strategy != "" {
+		// Write only the dashboard's key, so UI settings patches can change
+		// or clear the override without a stale legacy key taking precedence.
+		delete(entry, "strategy")
+		if strat.Strategy == "inherit" {
+			delete(entry, "fallbackStrategy")
+		} else {
+			entry["fallbackStrategy"] = strat.Strategy
+		}
+	}
+	if strat.StickyLimit > 0 {
+		entry["stickyLimit"] = strat.StickyLimit
+		entry["stickyRoundRobinLimit"] = strat.StickyLimit
+	}
+	if strat.JudgeModel != "" {
+		entry["judgeModel"] = strat.JudgeModel
+	}
+	if strat.FirstTokenTimeoutMs > 0 {
+		entry["firstTokenTimeoutMs"] = strat.FirstTokenTimeoutMs
+	}
+	if len(strat.FallbackCombos) > 0 {
+		entry["fallbackCombos"] = strat.FallbackCombos
+	}
+	if strat.ContextWindowMode != "" {
+		entry["contextWindowMode"] = strat.ContextWindowMode
+	}
+	if strat.ContextWindow > 0 {
+		entry["contextWindow"] = strat.ContextWindow
+	}
+	if len(entry) == 0 {
+		delete(currentMap, comboName)
+	} else {
+		currentMap[comboName] = entry
+	}
+	existing["comboStrategies"] = currentMap
+}
+
+// moveComboStrategy keeps name-keyed settings attached to a renamed combo.
+// Leave preconfigured target settings alone when the old name had no entry.
+func moveComboStrategy(existing map[string]any, oldName, newName string) {
+	if oldName == newName {
+		return
+	}
+	strategies, _ := existing["comboStrategies"].(map[string]any)
+	if entry, ok := strategies[oldName]; ok {
+		strategies[newName] = entry
+		delete(strategies, oldName)
+	}
 }
 
 // GetProviderOverride returns the stored override for one provider, or nil
