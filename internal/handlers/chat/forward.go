@@ -155,13 +155,23 @@ func (h *ChatHandler) forwardRequest(
 	// The Retry-After travels with the 429 so the account's gate can be held
 	// for the window the upstream itself asked for.
 	h.resilienceReportWithRetryAfter(provider, cfg, resp.StatusCode, resp.Header.Get("Retry-After"))
-	// #2927: Ordinary streams hold their slot until the relay returns, even
-	// if a watchdog has already closed the body. Register the release before
+	// #2927: Streams hold their active slot until the relay returns, even
+	// if a watchdog has already closed the body. Recovery changes the active
+	// slot only after a failed attempt has closed. Register the release before
 	// body cleanup so it runs last.
+	// The relay calls reopen synchronously from Read; concurrent body Close
+	// never touches the slot. Only this goroutine owns activeRelease.
+	activeRelease := release
+	releaseActiveSlot := func() {
+		if activeRelease != nil {
+			activeRelease()
+			activeRelease = nil
+		}
+	}
 	if isStream {
-		defer release()
+		defer releaseActiveSlot()
 	} else {
-		release()
+		releaseActiveSlot()
 	}
 
 	var bodyCloser io.Closer = resp.Body
@@ -207,15 +217,10 @@ func (h *ChatHandler) forwardRequest(
 		if resilience.StreamRecoveryEnabled() {
 			wireBody := body
 			relay = internalproxy.NewRecoverableStream(ctx, relay, func() (io.ReadCloser, error) {
-				// Recovery has closed the failed body. Release the original slot
-				// now so the reopen cannot queue behind itself. The release is
-				// idempotent; subsequent attempts release via their body Close.
-				release()
-				// #2936: a reopen is a fresh upstream dial, so it passes the
-				// same admission control as the original request; the slot
-				// rides the returned body's Close. A refusal (breaker open or
-				// semaphore full) gives the recovery up, exactly as any other
-				// reopen failure does.
+				// #2936: recovery has closed the failed body. Release that attempt's
+				// slot before re-admitting so MaxConcurrency == 1 streams do not
+				// self-deadlock. A refusal ends recovery without another dial.
+				releaseActiveSlot()
 				reopenRelease, allowed := h.resilienceAdmit(ctx, provider, cfg)
 				if !allowed {
 					return nil, fmt.Errorf("stream recovery reopen not admitted")
@@ -228,11 +233,11 @@ func (h *ChatHandler) forwardRequest(
 					return nil, err
 				}
 				if retry.StatusCode != http.StatusOK {
-					_ = retry.Body.Close()
-					reopenRelease()
+					_ = (releaseOnCloseBody{ReadCloser: retry.Body, release: reopenRelease}).Close()
 					return nil, fmt.Errorf("stream recovery reopen status %d", retry.StatusCode)
 				}
-				return releaseOnCloseBody{ReadCloser: retry.Body, release: reopenRelease}, nil
+				activeRelease = reopenRelease
+				return retry.Body, nil
 			})
 			bodyCloser = relay
 		}
