@@ -35,8 +35,6 @@ var grokTTSAudioTypes = map[string]string{
 	"alaw":  "audio/alaw",
 }
 
-// parseGrokTTSVoice reads "grok-tts/<voice>" against the single known model
-// (port of _base.js parseModelVoice for this adapter).
 func parseGrokTTSVoice(model string) string {
 	if voice, ok := strings.CutPrefix(model, grokTTSDefaultModel+"/"); ok && voice != "" {
 		return voice
@@ -58,7 +56,6 @@ func grokTTSVoiceID(raw map[string]any, voice, model string) string {
 	return parseGrokTTSVoice(model)
 }
 
-// forwardXAITTS rotates xAI accounts exactly like the ElevenLabs lane.
 func (h *MediaHandler) forwardXAITTS(w http.ResponseWriter, r *http.Request, body []byte, modelInfo *chat.ModelInfo, input, voice, respFmt string) {
 	if modelInfo.Model != grokTTSDefaultModel && !strings.HasPrefix(modelInfo.Model, grokTTSDefaultModel+"/") {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "Unsupported Grok speech model")
@@ -166,7 +163,7 @@ func (h *MediaHandler) tryXAITTSConn(w http.ResponseWriter, r *http.Request, mod
 		return http.StatusInternalServerError, "failed to build grok tts payload", false, false
 	}
 
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, grokTTSURL(h.ChatH, connData), bytes.NewReader(payloadBytes))
+	httpReq, err := handlerutil.NewOutboundRequest(r.Context(), http.MethodPost, grokTTSURL(h.ChatH, connData), bytes.NewReader(payloadBytes))
 	if err != nil {
 		return http.StatusInternalServerError, "failed to create grok tts request", false, false
 	}

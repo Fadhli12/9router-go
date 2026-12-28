@@ -198,8 +198,6 @@ func isCodebuddyRateLimit(body []byte) bool {
 	return data.Code == 6004 || codebuddyRateLimitRegex.MatchString(msg)
 }
 
-// transformCodebuddyBody forces stream=true, normalizes system prompt and caller
-// instructions, sanitizes external client markers, and handles reasoning params.
 func transformCodebuddyBody(body []byte) ([]byte, error) {
 	var reqMap map[string]any
 	if err := json.Unmarshal(body, &reqMap); err != nil {
@@ -399,9 +397,6 @@ func codebuddyConversationHeaders(req *Request, body []byte) map[string]string {
 	return codebuddyHeaders(req, nil, body)
 }
 
-// stableConversationUUID derives an RFC-4122-v5-shaped UUID from key via
-// SHA-1, matching the JS executor's derivation so the same session key maps
-// to the same conversation id across implementations.
 func stableConversationUUID(key string) string {
 	sum := sha1.Sum([]byte(key))
 	var b [16]byte

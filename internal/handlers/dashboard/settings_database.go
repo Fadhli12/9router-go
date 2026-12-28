@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/outboundproxy"
 )
 
 // HandleExportDatabase handles GET /api/settings/database (backup download).
@@ -53,7 +54,6 @@ func (h *DashboardHandler) HandleExportDatabase(w http.ResponseWriter, r *http.R
 	handlerutil.WriteJSONIndented(w, http.StatusOK, payload)
 }
 
-// HandleImportDatabase handles POST /api/settings/database (backup restore).
 func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -127,8 +127,18 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	// upstream re-applies the outbound proxy env here; the Go runtime has no
-	// equivalent yet (no outboundProxyUrl handling), so nothing to re-apply.
+	// Re-apply the global outbound proxy from the restored settings (#3120):
+	// a backup that carries outboundProxyUrl/outboundNoProxy takes effect on
+	// this restore, matching pro's applyOutboundProxyEnv call at the same
+	// site — without it the restored control sat inert until a restart. The
+	// payload's settings block is what the import wrote (the proxy keys are
+	// not secrets, so nothing was merged over them), and reading the map
+	// here keeps the re-apply from opening a fresh DB connection.
+	if !dryRun {
+		if restoredSettings, ok := payload["settings"].(map[string]any); ok {
+			outboundproxy.Apply(restoredSettings)
+		}
+	}
 
 	if dryRun {
 		report["success"] = true
@@ -139,8 +149,6 @@ func (h *DashboardHandler) HandleImportDatabase(w http.ResponseWriter, r *http.R
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
-// databaseExport is the backup payload shape shared with the Next dashboard so
-// a backup taken on one runtime restores on the other.
 type databaseExport struct {
 	Settings            map[string]any   `json:"settings,omitzero"`
 	ProviderConnections []map[string]any `json:"providerConnections"`
@@ -161,21 +169,11 @@ type databaseExport struct {
 	Scope *backupScope `json:"scope,omitempty"`
 }
 
-// queryer is the read surface shared by *sql.DB and *sql.Tx, so the export
-// walk can run either directly or inside one snapshot transaction.
 type queryer interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 	QueryRow(query string, args ...any) *sql.Row
 }
 
-// exportDatabase reads the dashboard tables into the shared backup payload.
-//
-// Every read happens inside one transaction. Reading table by table on a bare
-// *sql.DB would let a write land between two queries, so a key deleted between
-// the apiKeys query and the access query would export as a key with no
-// allowlist — which restores as unrestricted. The transaction pins one
-// snapshot for the whole walk, so the backup is a state the database was
-// actually in.
 func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport, error) {
 	rawDB := h.Repo.RawDB()
 	tx, err := rawDB.BeginTx(ctx, nil)
@@ -311,8 +309,6 @@ func (h *DashboardHandler) exportDatabase(ctx context.Context) (*databaseExport,
 	return out, nil
 }
 
-// getSettingsRawTx reads the settings blob inside an existing transaction, so
-// the export's settings and its table walks come from the same snapshot.
 func getSettingsRawTx(ctx context.Context, tx *sql.Tx) (map[string]any, error) {
 	var rawData string
 	err := tx.QueryRowContext(ctx, `SELECT data FROM settings WHERE id = 1`).Scan(&rawData)
@@ -334,15 +330,6 @@ func getSettingsRawTx(ctx context.Context, tx *sql.Tx) (map[string]any, error) {
 
 var errSafetySnapshot = errors.New("write safety snapshot")
 
-// importDatabase wipes the dashboard tables and restores a backup payload,
-// matching Next's importDb transaction. A scoped payload (scope from the
-// backup file) wipes and restores only its sections; an unscoped one keeps
-// the full wipe every section of the database expects.
-//
-// A dry run walks the identical transaction and rolls it back, so the report
-// describes what a real import would do without writing anything. Rolling back
-// is what makes that true: every statement runs, so a payload that would fail
-// halfway fails here too instead of looking clean.
 func (h *DashboardHandler) importDatabase(ctx context.Context, payload map[string]any, scope backupScope, dryRun bool) (map[string]any, error) {
 	if !dryRun {
 		// Keep concurrent restores from snapshotting the same pre-import state.

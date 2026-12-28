@@ -21,6 +21,7 @@ import (
 	"9router/proxy/internal/headroom"
 	"9router/proxy/internal/healthz"
 	"9router/proxy/internal/minimaxcheckin"
+	"9router/proxy/internal/outboundproxy"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
 	"9router/proxy/internal/proxy/oauth"
@@ -64,9 +65,6 @@ type ServerParams struct {
 	ChatHandler *chat.ChatHandler `optional:"true"`
 }
 
-// Server timeouts are fixed rather than configurable on purpose: the values
-// below bound how long one client can hold one connection, so making them
-// tunable would put a Slowloris knob in reach of anyone who edits .env.
 const (
 	// serverReadHeaderTimeout caps how long a client may take to finish
 	// sending request headers. Same value as the OAuth callback listener in
@@ -118,6 +116,13 @@ func ProvideServer(p ServerParams) *http.Server {
 			}
 			updater.StartBackgroundCheck(shutdown.Context(), autoUpdate)
 			log.Printf("[config] auto-update enabled=%v", autoUpdate)
+			// The global outbound proxy (#3120): applied once at boot here,
+			// and re-applied by the settings-restore handler after an import,
+			// so a proxy configured in settings governs OAuth token
+			// exchanges, usage fetchers and probes without a restart.
+			if rawSettings, sErr := p.Repo.GetSettingsRaw(); sErr == nil {
+				outboundproxy.Apply(rawSettings)
+			}
 
 			catalogPath := filepath.Join(filepath.Dir(p.Config.DatabasePath), "model-catalog.json")
 			providers.StartBackgroundCatalogSync(shutdown.Context(), nil, catalogPath)
@@ -295,22 +300,6 @@ func startAutoPingScheduler(ctx context.Context, repo *db.Repo, chatH *chat.Chat
 	log.Println("[autoping] scheduler started")
 }
 
-// startUptimeHeartbeat starts the Uptime Kuma push loop.
-//
-// The loop ticks on the operator's configured interval and pushes a heartbeat
-// to the push URL saved in settings, so a monitor learns the gateway is down
-// from the missing heartbeat rather than an operator learning it from a CLI
-// tool that stopped answering.
-//
-// The configuration is read from the settings row on EVERY tick, never cached,
-// so a URL saved in the dashboard takes effect on the next heartbeat without a
-// restart. A tick with no configuration is a no-op rather than an error: an
-// operator who never set a push URL must not produce a failure log a minute.
-//
-// The loop is bound to the shutdown context, so it stops with the other
-// background loops. A failed push is logged and dropped — the monitor marks
-// the gateway down when the next push does not arrive either, and retrying
-// inside the tick would stall the loop on a monitor that is already gone.
 func startUptimeHeartbeat(ctx context.Context, repo *db.Repo) {
 	if repo == nil {
 		return
@@ -339,10 +328,6 @@ func startUptimeHeartbeat(ctx context.Context, repo *db.Repo) {
 	log.Println("[uptime] heartbeat loop started")
 }
 
-// startQoderCheckin claims Qoder's daily credits on a 30-minute loop. The
-// setting is read on every tick, so toggling qoderCheckin in the dashboard
-// takes effect without a restart. Credentials come from the stored Qoder
-// connections and never leave this process except to that site's openapi host.
 func startQoderCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
 	if repo == nil {
 		return
@@ -357,12 +342,6 @@ func startQoderCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
 	go loop.Run(ctx)
 }
 
-// startMiniMaxCheckin claims MiniMax Code's daily check-in credits on a
-// 30-minute loop. The setting is read on every tick, so toggling minimaxCheckin
-// in the dashboard takes effect without a restart. The signed account call and
-// credential refresh live in the dashboard handler; this wires its checker into
-// the background loop. Credentials come from the stored MiniMax Code OAuth
-// connections and never leave this process except to that site's account host.
 func startMiniMaxCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
 	if repo == nil {
 		return
@@ -377,9 +356,6 @@ func startMiniMaxCheckin(ctx context.Context, repo *db.Repo, dataDir string) {
 	go loop.Run(ctx)
 }
 
-// startHeadroomOnBoot launches the local Headroom proxy sidecar if enabled in settings.
-// The proxy is spawned detached (proc.Detached, tracked via PID file) so it persists
-// across server restarts independently and is deliberately not cancelled by server shutdown.
 func startHeadroomOnBoot(repo *db.Repo, dataDir string) {
 	if repo == nil {
 		return

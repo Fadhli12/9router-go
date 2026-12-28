@@ -14,8 +14,6 @@ import (
 	toml "github.com/pelletier/go-toml/v2"
 )
 
-// buildLarge returns a sample of about target bytes for one format, with the
-// edited key last so the splice lands at the end of the document.
 func buildLarge(format Format, target int) ([]byte, Edit) {
 	var b strings.Builder
 	switch format {

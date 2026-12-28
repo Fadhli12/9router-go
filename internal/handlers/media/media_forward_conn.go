@@ -33,11 +33,6 @@ func preferredMediaConnID(r *http.Request, modelInfo *chat.ModelInfo) string {
 	return modelInfo.ConnectionID
 }
 
-// mediaForwardURL is the one URL builder for both the direct connection lane
-// and the combo lane. The gateway endpoint is a route, not a vendor path, and
-// a registry BaseURL ending in /v1 already carries that segment: appending it
-// again produced /v1/v1/audio/speech. A provider that publishes a dedicated
-// lane URL still wins unless the connection overrode its BaseURL.
 func mediaForwardURL(providerCfg *providers.ProviderConfig, connData *chat.ConnectionData, endpoint string) string {
 	baseURL := strings.TrimRight(providerCfg.BaseURL, "/")
 	if connData != nil && connData.BaseURL != "" {
@@ -97,6 +92,9 @@ func (e *mediaForwardAttemptErr) write(w http.ResponseWriter) {
 	if e.rawBody != nil {
 		if e.headers != nil {
 			copyUpstreamHeaders(w.Header(), e.headers)
+		}
+		if w.Header().Get("Content-Type") == "" {
+			w.Header().Set("Content-Type", http.DetectContentType(e.rawBody))
 		}
 		w.WriteHeader(e.status)
 		_, _ = w.Write(e.rawBody)
@@ -194,6 +192,16 @@ func (h *MediaHandler) tryMediaForwardConn(
 			return &mediaForwardAttemptErr{status: http.StatusBadRequest, jsonMsg: derr.Error(), retryable: false}
 		}
 		targetURL = desearchURL
+		attemptBody = nil
+	}
+	// Jina's search lane is a GET with the query in the path
+	// (s.jina.ai/<query>); the POST body is unreadable upstream.
+	if endpoint == "/v1/search" && providerCfg.SearchMethod == "GET" && modelInfo.Provider == "jina-reader" {
+		jinaURL, jerr := jinaSearchParams(targetURL, body)
+		if jerr != nil {
+			return &mediaForwardAttemptErr{status: http.StatusBadRequest, jsonMsg: jerr.Error(), retryable: false}
+		}
+		targetURL = jinaURL
 		attemptBody = nil
 	}
 	if endpoint == "/v1/search" && modelInfo.Provider == "keenable" {
@@ -306,6 +314,9 @@ func (h *MediaHandler) tryMediaForwardConn(
 	req.Header.Del("Proxy-Authorization")
 	for k, v := range providerCfg.StaticHeaders {
 		req.Header.Set(k, v)
+	}
+	if modelInfo.Provider == "jina-reader" {
+		req.Header.Set("X-Respond-With", "no-content")
 	}
 	if fetchFmt != "" && (modelInfo.Provider == "jina-reader" || modelInfo.Provider == "jina") {
 		req.Header.Set("x-respond-with", fetchFmt)
@@ -436,8 +447,6 @@ func rewriteMultipartModelPart(body []byte, contentType, oldModel, newModel stri
 	return buf.Bytes(), nil
 }
 
-// isImageEndpoint reports whether the endpoint is one of the gateway's image
-// routes, in both the /v1-prefixed and bare spellings.
 func isImageEndpoint(endpoint string) bool {
 	switch endpoint {
 	case "/v1/images/generations", "/images/generations",

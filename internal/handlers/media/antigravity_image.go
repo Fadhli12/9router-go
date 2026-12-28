@@ -26,8 +26,6 @@ type antigravityNonRetryableError struct {
 func (e *antigravityNonRetryableError) Error() string { return e.err.Error() }
 func (e *antigravityNonRetryableError) Unwrap() error { return e.err }
 
-// handleAntigravityImage handles image generation requests for Antigravity,
-// executing via CloudCode's v1internal:generateContent and translating the response to OpenAI image format.
 func (h *MediaHandler) handleAntigravityImage(w http.ResponseWriter, r *http.Request, body []byte, modelInfo *chat.ModelInfo) error {
 	if handlerutil.GetServiceKind(r.Context()) == "" {
 		r = r.WithContext(handlerutil.WithServiceKind(r.Context(), "image"))
@@ -191,7 +189,7 @@ func (h *MediaHandler) tryAntigravityImageConn(w http.ResponseWriter, r *http.Re
 	}
 	targetURL := fmt.Sprintf("%s/v1internal:generateContent", baseURL)
 
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(wrappedReq))
+	httpReq, err := handlerutil.NewOutboundRequest(r.Context(), http.MethodPost, targetURL, bytes.NewReader(wrappedReq))
 	if err != nil {
 		return fmt.Errorf("create request: %w", err)
 	}

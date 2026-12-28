@@ -25,6 +25,11 @@ export const PROVIDER_ID_TO_ALIAS: Record<string, string> = {
   "totu-ai": "totu-ai",
   "nodecode": "nodecode",
   "atlara": "atlara",
+  "kado": "kado",
+  "hopscotch": "hopscotch",
+  "sidehop": "sidehop",
+  "martllm": "martllm",
+  "scrokroad": "scrokroad",
   "tokenharbor": "tokenharbor",
   "alicode": "alicode",
   "alicode-intl": "alicode-intl",
@@ -1796,6 +1801,13 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "name": "Cyber v1"
     }
   ],
+  "kado": [
+    {
+      "id": "kado",
+      "name": "Kado",
+      "contextLength": 128000
+    }
+  ],
   "atlara": [
     {
       "id": "DeepSeek-V4.1-Flash",
@@ -1804,6 +1816,178 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
     {
       "id": "GLM-5.3",
       "name": "GLM 5.3"
+    }
+  ],
+  "hopscotch": [
+    {
+      "id": "z-ai/glm-5.3",
+      "name": "GLM-5.3"
+    },
+    {
+      "id": "google-aistudio/gemini-4-neon",
+      "name": "Gemini 4 Neon"
+    }
+  ],
+  "sidehop": [
+    {
+      "id": "deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro"
+    },
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "deepseek-v4-pro",
+      "name": "DeepSeek V4 Pro"
+    },
+    {
+      "id": "deepseek-v3.2",
+      "name": "DeepSeek V3.2"
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017",
+      "name": "DeepSeek V4.1 Flash 1017"
+    },
+    {
+      "id": "kimi-k3",
+      "name": "Kimi K3"
+    },
+    {
+      "id": "glm-5.4",
+      "name": "GLM 5.4"
+    },
+    {
+      "id": "glm-5.3",
+      "name": "GLM 5.3"
+    },
+    {
+      "id": "glm-5.3-flash",
+      "name": "GLM 5.3 Flash"
+    },
+    {
+      "id": "minimax-m3.1-flash",
+      "name": "MiniMax M3.1 Flash"
+    },
+    {
+      "id": "muse-ember-1.1",
+      "name": "Muse Ember 1.1"
+    },
+    {
+      "id": "mistral-5-flash",
+      "name": "Mistral 5 Flash"
+    },
+    {
+      "id": "muse-glimmer-1.5",
+      "name": "Muse Glimmer 1.5"
+    },
+    {
+      "id": "gpt-oss-120b",
+      "name": "GPT-OSS 120B"
+    },
+    {
+      "id": "gpt-oss-20b",
+      "name": "GPT-OSS 20B"
+    },
+    {
+      "id": "qwen3.5-9b",
+      "name": "Qwen3.5 9B"
+    },
+    {
+      "id": "qwen3-235b-a22b-2507",
+      "name": "Qwen3 235B A22B 2507"
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B A3B"
+    },
+    {
+      "id": "gemma-4-31b",
+      "name": "Gemma 4 31B"
+    },
+    {
+      "id": "gemma-4-26b-a4b",
+      "name": "Gemma 4 26B A4B"
+    },
+    {
+      "id": "deepseek-v4.1-flash-uncensored",
+      "name": "DeepSeek V4.1 Flash Uncensored"
+    },
+    {
+      "id": "glm-5.3-flash-uncensored",
+      "name": "GLM 5.3 Flash Uncensored"
+    },
+    {
+      "id": "abliterated-large-flash-v2",
+      "name": "Abliterated Large Flash V2"
+    },
+    {
+      "id": "abliterated-large-v2",
+      "name": "Abliterated Large V2"
+    },
+    {
+      "id": "abliterated-large-flash",
+      "name": "Abliterated Large Flash"
+    },
+    {
+      "id": "deepseek-v4.1-flash-1017-uncensored",
+      "name": "DeepSeek V4.1 Flash 1017 Uncensored"
+    },
+    {
+      "id": "qwen3.6-plus-uncensored",
+      "name": "Qwen3.6 Plus Uncensored"
+    },
+    {
+      "id": "gemma-4-26b-a4b-uncensored",
+      "name": "Gemma 4 26B A4B Uncensored"
+    },
+    {
+      "id": "glm-4.7-flash-heretic",
+      "name": "GLM 4.7 Flash Heretic"
+    },
+    {
+      "id": "venice-uncensored-1.2",
+      "name": "Venice Uncensored 1.2"
+    },
+    {
+      "id": "venice-uncensored-role-play",
+      "name": "Venice Uncensored Role Play"
+    },
+    {
+      "id": "kimi-k3.1-pro-abliterated",
+      "name": "Kimi K3.1 Pro Abliterated"
+    }
+  ],
+  "martllm": [
+    {
+      "id": "deepseek/deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "z-ai/glm-5.3",
+      "name": "GLM 5.3"
+    }
+  ],
+  "scrokroad": [
+    {
+      "id": "deepseek-v4.1-flash",
+      "name": "DeepSeek V4.1 Flash"
+    },
+    {
+      "id": "glm-5.3-flash-uncensored",
+      "name": "GLM-5.3 Flash Uncensored"
+    },
+    {
+      "id": "glm-5.4-uncensored",
+      "name": "GLM-5.4 Uncensored"
+    },
+    {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro"
     }
   ],
   "totu-ai": [
@@ -8958,6 +9142,49 @@ export const BUILTIN_MODELS_BY_PROVIDER: Record<string, ProviderModel[]> = {
       "id": "search",
       "name": "SearXNG Web Search"
     }
+  ],
+  // kimi-coding and deeprelay publish no live /models feed the dashboard can
+  // fetch, so their rows are the only way the operator sees models the gateway
+  // routes: without these blocks the provider page rendered an empty grid and
+  // hid Check All Models entirely, while /v1/models still served the ids.
+  // The ids mirror internal/providers/registry_models.go exactly — the parity
+  // test (TestDashboardCatalogListsEveryRoutedModel) fails on any drift.
+  "kimi-coding": [
+    { "id": "kimi-k3", "name": "kimi-k3" },
+    { "id": "k3", "name": "k3" },
+    { "id": "k3.1-pro", "name": "k3.1-pro" },
+    { "id": "k3.1-pro-highspeed", "name": "k3.1-pro-highspeed" },
+    { "id": "kimi-k3.1-pro", "name": "kimi-k3.1-pro" },
+    { "id": "kimi-for-coding", "name": "kimi-for-coding" },
+    { "id": "kimi-for-coding-highspeed", "name": "kimi-for-coding-highspeed" },
+    { "id": "kimi-k2.7-code", "name": "kimi-k2.7-code" },
+    { "id": "kimi-k2.7-code-highspeed", "name": "kimi-k2.7-code-highspeed" },
+    { "id": "kimi-k2.6", "name": "kimi-k2.6" },
+    { "id": "kimi-k2.5", "name": "kimi-k2.5" },
+    { "id": "kimi-k2.5-thinking", "name": "kimi-k2.5-thinking" },
+    { "id": "kimi-latest", "name": "kimi-latest" }
+  ],
+  "deeprelay": [
+    { "id": "deeprelay/deepseek-v4-pro", "name": "deeprelay/deepseek-v4-pro" },
+    { "id": "deeprelay/deepseek-v4.1-flash", "name": "deeprelay/deepseek-v4.1-flash" },
+    { "id": "deeprelay/kimi-k3.1-pro", "name": "deeprelay/kimi-k3.1-pro" },
+    { "id": "deeprelay/kimi-k3", "name": "deeprelay/kimi-k3" },
+    { "id": "deeprelay/glm-5.3", "name": "deeprelay/glm-5.3" },
+    { "id": "deeprelay/glm-5.3-flash", "name": "deeprelay/glm-5.3-flash" },
+    { "id": "deeprelay/glm-5.2", "name": "deeprelay/glm-5.2" },
+    { "id": "deeprelay/qwen3.8-max", "name": "deeprelay/qwen3.8-max" },
+    { "id": "deeprelay/qwen3.8-flash", "name": "deeprelay/qwen3.8-flash" },
+    { "id": "deeprelay/qwen3.7-max", "name": "deeprelay/qwen3.7-max" },
+    { "id": "deeprelay/qwen3.7-plus", "name": "deeprelay/qwen3.7-plus" },
+    { "id": "deeprelay/qwen3.6-plus", "name": "deeprelay/qwen3.6-plus" },
+    { "id": "deeprelay/qwen3.5-9b", "name": "deeprelay/qwen3.5-9b" },
+    { "id": "deeprelay/minimax-m3.1-flash", "name": "deeprelay/minimax-m3.1-flash" },
+    { "id": "deeprelay/muse-spark-open-816b-a42b", "name": "deeprelay/muse-spark-open-816b-a42b" },
+    { "id": "deeprelay/muse-glimmer-30b", "name": "deeprelay/muse-glimmer-30b" },
+    { "id": "deeprelay/gpt-oss-120b", "name": "deeprelay/gpt-oss-120b" },
+    { "id": "deeprelay/qwen3-embedding-8b", "name": "deeprelay/qwen3-embedding-8b", "kind": "embedding" },
+    { "id": "deeprelay/seedream-4.0", "name": "deeprelay/seedream-4.0", "kind": "image" },
+    { "id": "deeprelay/wan2.7-t2v", "name": "deeprelay/wan2.7-t2v", "kind": "video" }
   ],
 };
 export const PROVIDER_MODELS = BUILTIN_MODELS_BY_PROVIDER;

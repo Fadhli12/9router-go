@@ -123,6 +123,20 @@ var postgresTables = []pgTableDef{
 		},
 	},
 	{
+		name: "thinkingCache",
+		columns: []pgColumn{
+			{"key", "TEXT PRIMARY KEY"},
+			{"kind", "TEXT NOT NULL"},
+			{"expiresAt", "TEXT NOT NULL"},
+			{"sizeBytes", "BIGINT NOT NULL"},
+			{"payload", "TEXT NOT NULL"},
+			{"updatedAt", "TEXT NOT NULL"},
+		},
+		indexes: []string{
+			"CREATE INDEX IF NOT EXISTS idx_tc_expires ON thinkingCache(expiresAt)",
+		},
+	},
+	{
 		name: "prompt_templates",
 		columns: []pgColumn{
 			{"id", "BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY"},
@@ -757,9 +771,3 @@ var postgresTables = []pgTableDef{
 		},
 	},
 }
-
-// Teams port (issue #2676): the team row and the per-key billing
-// history. Membership is the open binding (valid_to IS NULL); the
-// one-active-binding-per-key partial unique index is what turns a
-// concurrent reassignment into a retryable conflict instead of a
-// silent overwrite.

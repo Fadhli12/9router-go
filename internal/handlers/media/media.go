@@ -48,15 +48,6 @@ func NewMediaHandler(repo *db.Repo, ts *shared.TokenSaverConfig, chatH *chat.Cha
 	}
 }
 
-// mediaConnectionError renders why a media lane found no usable account.
-//
-// GetBestConnection already distinguishes the cases that matter: "every
-// account is parked in cooldown until <stamp>" is a temporary condition that
-// resolves on its own, while "all excluded" or a parse failure is not. The
-// generic "no active connections" text this replaced collapsed both into one
-// sentence, so an operator whose account was merely cooling down read it as a
-// broken credential — and the dashboard's model sweep had no way to tell the
-// untested models from the genuinely broken ones.
 func mediaConnectionError(err error, provider string) string {
 	if err != nil && err.Error() != "" {
 		return err.Error()
@@ -64,7 +55,6 @@ func mediaConnectionError(err error, provider string) string {
 	return fmt.Sprintf("no active connections for provider: %s", provider)
 }
 
-// kindFromEndpoint infers the media serviceKind from the API endpoint.
 func kindFromEndpoint(endpoint string) string {
 	switch {
 	case strings.HasPrefix(endpoint, "/v1/images/") || strings.HasPrefix(endpoint, "/images/"):
@@ -95,7 +85,6 @@ func IsConnectionMediaEligible(conn *models.ProviderConnection, serviceKind ...s
 	return conn.IsMediaActive(serviceKind...)
 }
 
-// SelectMediaConnections returns all active connections for provider eligible for media routing.
 func (h *MediaHandler) SelectMediaConnections(provider string, serviceKind ...string) ([]*models.ProviderConnection, error) {
 	if h.Repo == nil {
 		return nil, nil
@@ -236,7 +225,7 @@ func (h *MediaHandler) tryJSONMediaLaneConn(
 		targetURL = strings.Replace(targetURL, "{accountId}", accountID, 1)
 	}
 	targetURL = strings.ReplaceAll(targetURL, "{model}", modelInfo.Model)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(finalBody))
+	req, err := handlerutil.NewOutboundRequest(ctx, http.MethodPost, targetURL, bytes.NewReader(finalBody))
 	if err != nil {
 		return &jsonMediaAttemptErr{status: http.StatusInternalServerError, jsonMsg: fmt.Sprintf("create request: %v", err), retryable: false}
 	}

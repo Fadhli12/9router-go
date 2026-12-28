@@ -42,9 +42,6 @@ func (v *comboVisited) marked(name string) bool {
 	return v.set[name]
 }
 
-// claim marks name as dispatched and reports whether this caller is the one
-// that gets to dispatch it: the check and the mark are one atomic step, so a
-// raced sibling cannot dispatch the same combo between them.
 func (v *comboVisited) claim(name string) bool {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -55,10 +52,6 @@ func (v *comboVisited) claim(name string) bool {
 	return true
 }
 
-// handleComboFallback iterates through combo model entries, trying each one.
-// Auto-capability-switch: floats vision/pdf-capable models to the front.
-// adapterModels holds the capacity-adapter entries injected for this request;
-// their history is trimmed to their context window before forwarding.
 func (h *ChatHandler) handleComboFallback(ctx context.Context, w http.ResponseWriter, body []byte, comboModels []string, strategy string, isStream bool, translateResponse bool, comboName string, stickyLimit int, adapterModels ...string) {
 	if FallbackAttemptRecorderFrom(ctx) == nil {
 		ctx = WithFallbackAttemptRecorder(ctx, NewFallbackAttemptRecorder())
@@ -347,20 +340,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 					var err error
 					picked, cData, err = h.getBestConnectionWithContext(candidateCtx, modelInfo.Provider, modelInfo.ConnectionID, entryExcludes(excludeIDs, tried), modelInfo.Model)
 					if err != nil {
-						// A node the gateway refuses on purpose — expired contract,
-						// spent lifetime quota — must reach the client as that
-						// refusal rather than as an anonymous "all combo models
-						// failed": an operator can act on the first and not on the
-						// second.
-						if refusal, blocked := providerLimitRefusal(err); blocked {
-							log.Info("combo", "provider node unusable, next candidate",
-								"provider", modelInfo.Provider, "model", modelInfo.Model, "axis", refusal.Axis)
-							var refusedErr *upstreamError
-							errors.As(err, &refusedErr)
-							if refusedErr != nil {
-								lastErr = refusedErr
-							}
-						}
+						recordComboConnPickError(err, modelInfo.Provider, modelInfo.Model, &retry, &lastErr)
 						break
 					}
 					connID = picked.ID
@@ -373,17 +353,16 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 				// out rate-limit windows on this connection instead of
 				// skipping them (recordModelCooldown still writes the lock,
 				// and the dashboard badge keeps showing it).
-				if picked != nil {
+				if lockUntil, locked := connectionModelLockUntil(picked, modelInfo.Provider, modelInfo.Model); locked {
 					lockKey := canonicalLockModel(modelInfo.Provider, modelInfo.Model)
-					locked := db.ConnectionModelLockedData(picked.Data, lockKey)
-					if !locked && lockKey != modelInfo.Model {
-						locked = db.ConnectionModelLockedData(picked.Data, modelInfo.Model)
+					log.Warn("combo", "skip locked connection", "provider", modelInfo.Provider, "model", modelInfo.Model, "lockKey", lockKey, "conn", picked.ID)
+					cooldownUE := cooldownUpstreamError(lockUntil)
+					retry.note(cooldownUE)
+					if lastErr == nil {
+						lastErr = cooldownUE
 					}
-					if locked && !ignoresRateLimit(picked) {
-						log.Warn("combo", "skip locked connection", "provider", modelInfo.Provider, "model", modelInfo.Model, "lockKey", lockKey, "conn", picked.ID)
-						excludeIDs = append(excludeIDs, picked.ID)
-						continue
-					}
+					tried = append(tried, picked.ID)
+					continue
 				}
 				// Plaintext reasoning replay is authorized per concrete
 				// connection AND model. Preflight proved the resolved seat set,
@@ -517,7 +496,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 							Body:       preOutputQuotaBody(code, fwdErr.Error()),
 						}
 						h.recordModelCooldown(ctx, modelInfo.Provider, modelInfo.Model, connID, ue)
-						h.comboLockRetryable(ctx, &excludeIDs, connID, modelInfo.Provider, modelInfo.Model, ue)
+						h.comboLockRetryableScoped(ctx, &excludeIDs, &tried, connID, modelInfo.Provider, modelInfo.Model, ue)
 						retry.note(ue)
 						lastErr = ue
 						break
@@ -538,7 +517,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 						}
 						h.recordModelCooldown(ctx, modelInfo.Provider, modelInfo.Model, connID, ue)
 						if triggers[ue.StatusCode] {
-							h.comboLockRetryable(ctx, &excludeIDs, connID, modelInfo.Provider, modelInfo.Model, ue)
+							h.comboLockRetryableScoped(ctx, &excludeIDs, &tried, connID, modelInfo.Provider, modelInfo.Model, ue)
 						}
 						retry.note(ue)
 						lastErr = ue
@@ -615,6 +594,11 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 						// not to this request: park it even when this combo's fallback
 						// triggers exclude 403.
 						if h.quarantineAntigravityTOS(ctx, modelInfo.Provider, connID, ue) {
+							retry.note(ue)
+							lastErr = ue
+							continue
+						}
+						if h.parkUnentitledCodexAccount(ctx, modelInfo.Provider, modelInfo.Model, connID, ue) {
 							retry.note(ue)
 							lastErr = ue
 							continue
@@ -697,7 +681,7 @@ func (h *ChatHandler) handleComboFallbackWithVisited(ctx context.Context, cw *co
 								log.Info("combo", "gateway fault, next member keeps the account",
 									"status", ue.StatusCode, "provider", modelInfo.Provider, "conn", connID)
 							} else {
-								h.comboLockRetryable(ctx, &excludeIDs, connID, modelInfo.Provider, modelInfo.Model, ue)
+								h.comboLockRetryableScoped(ctx, &excludeIDs, &tried, connID, modelInfo.Provider, modelInfo.Model, ue)
 							}
 						}
 						retry.note(ue)

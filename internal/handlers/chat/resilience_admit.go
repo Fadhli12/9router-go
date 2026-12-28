@@ -2,11 +2,14 @@ package chat
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"9router/proxy/internal/errclass"
@@ -14,29 +17,6 @@ import (
 	"9router/proxy/internal/resilience"
 )
 
-// Provider-level admission control helpers.
-//
-// The keys used here are deliberately derived rather than threaded through the
-// call chain: forwardRequest already receives the provider config and the API
-// key, and every OpenAI-compatible lane converges on it, so deriving the
-// account and proxy identity at that one point covers all of them without
-// changing a signature per lane.
-//
-// The account key is a digest of the credential, not the credential itself, so
-// it can appear in logs and the dashboard's resilience panel without disclosing
-// a key. The proxy component is the proxy pool id carried on the config's
-// HeaderOverrides by the connection that built it; absent that, the request is
-// direct and the semaphore key groups all direct traffic for the provider.
-
-// resilienceAdmit consults the breaker then reserves the account's slot.
-//
-// The breaker is checked first and the semaphore only entered when it passes:
-// queueing behind an account while the provider itself is failing would hold
-// requests for a reset timeout no account slot can shorten.
-//
-// allowed=false means the request must not go out. The caller reports it to the
-// client as a 503, which is what the caller would have received from the
-// failing provider anyway — the breaker only saves the round trip.
 func (h *ChatHandler) resilienceAdmit(ctx context.Context, provider string, cfg *providers.ProviderConfig) (func(), bool) {
 	// The suspension latch is consulted before the nil check because it is
 	// package state rather than controller state: a handler built without a
@@ -58,13 +38,6 @@ func (h *ChatHandler) resilienceAdmit(ctx context.Context, provider string, cfg 
 	return release, true
 }
 
-// resilienceReport charges a provider-level outcome to the breaker and releases
-// the account slot.
-//
-// Only provider-level statuses count. A 401, 429 or plain 400 says something
-// about the account or the request, and charging it to the breaker would trip
-// the breaker for every healthy account sharing the provider — which is the
-// opposite of what the layer is for.
 func (h *ChatHandler) resilienceReport(provider string, cfg *providers.ProviderConfig, status int) {
 	h.resilienceReportWithRetryAfter(provider, cfg, status, "")
 }
@@ -114,10 +87,6 @@ func (h *ChatHandler) resilienceReportWithRetryAfter(provider string, cfg *provi
 		resilienceAccountKey(cfg, h.apiKeyForResilience(cfg)), resilienceProxyKey(cfg), nil, status)
 }
 
-// resilienceIsProviderFailure reports whether a status counts against the
-// breaker. 429 is deliberately excluded: it is per-account rate limiting, and
-// counting it would trip the breaker once a few accounts are individually
-// throttled, blocking every healthy account with them.
 func resilienceIsProviderFailure(status int) bool {
 	switch status {
 	case http.StatusRequestTimeout, http.StatusInternalServerError,
@@ -129,9 +98,6 @@ func resilienceIsProviderFailure(status int) bool {
 	}
 }
 
-// apiKeyForResilience returns the credential the request will actually send.
-// The default key is the fallback for providers that authenticate every caller
-// the same way, so it still identifies the account for keying purposes.
 func (h *ChatHandler) apiKeyForResilience(cfg *providers.ProviderConfig) string {
 	if cfg == nil {
 		return ""
@@ -142,18 +108,15 @@ func (h *ChatHandler) apiKeyForResilience(cfg *providers.ProviderConfig) string 
 	return ""
 }
 
-// resilienceAccountKey digests the credential so it can be logged and shown in
-// the dashboard without disclosing the key. Two connections to the same
-// provider with different credentials get different gates, which is what stops
-// one account's concurrency from throttling another's.
 func resilienceAccountKey(cfg *providers.ProviderConfig, apiKey string) string {
 	if apiKey == "" {
 		// No credential to distinguish accounts by: key on the endpoint so at
 		// least separate compatible nodes do not share a gate.
 		return "host:" + resilienceHost(cfg)
 	}
-	sum := sha256.Sum256([]byte(apiKey))
-	return "key:" + hex.EncodeToString(sum[:8])
+	mac := hmac.New(sha256.New, resilienceHashKey())
+	_, _ = mac.Write([]byte(apiKey))
+	return "key:" + hex.EncodeToString(mac.Sum(nil)[:8])
 }
 
 // resilienceProxyKey returns the proxy component of the semaphore key.
@@ -183,8 +146,14 @@ func resilienceProxyKey(cfg *providers.ProviderConfig) string {
 	return "direct"
 }
 
-// resilienceHost extracts the host from a provider's base URL, for the
-// no-credential keying case.
+// resilienceHashKey is a process-local HMAC key for the resilience account
+// key: the gate state lives only in this process, so the key resets with it.
+var resilienceHashKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
+})
+
 func resilienceHost(cfg *providers.ProviderConfig) string {
 	if cfg == nil || cfg.BaseURL == "" {
 		return "unknown"

@@ -24,8 +24,6 @@ package chat
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"io"
 	"net/http"
 	"strings"
@@ -36,13 +34,12 @@ import (
 
 	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/keyedhash"
 	"9router/proxy/internal/log"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
 )
 
-// MiniMax discovery endpoints. Variables so tests can point them at a local
-// server, the same rule every live resolver in this package follows.
 var (
 	minimaxOpenAIModelsURL    = "https://api.minimax.io/v1/models"
 	minimaxAnthropicModelsURL = "https://api.minimax.io/anthropic/v1/models"
@@ -77,8 +74,7 @@ func (h *ChatHandler) fetchMiniMaxLiveCatalog(ctx context.Context, conn *models.
 	if key == "" {
 		return nil
 	}
-	fingerprint := sha256.Sum256([]byte(key))
-	cacheKey := hex.EncodeToString(fingerprint[:])
+	cacheKey := keyedhash.Hex([]byte(key))
 
 	minimaxModelsCache.mu.Lock()
 	if entry, ok := minimaxModelsCache.entries[cacheKey]; ok && time.Now().Before(entry.expiresAt) {
@@ -182,9 +178,6 @@ func (h *ChatHandler) fetchMiniMaxLiveCatalog(ctx context.Context, conn *models.
 	return merged
 }
 
-// fetchMiniMaxModelsFeed reads one authenticated MiniMax feed. Any failure —
-// transport, non-200, malformed body, empty catalogue — yields nil so the
-// caller keeps the other feed's (or the previous) list.
 func (h *ChatHandler) fetchMiniMaxModelsFeed(ctx context.Context, url string, headers map[string]string) []LiveModel {
 	reqCtx, cancel := context.WithTimeout(ctx, minimaxModelsFetchTimeout)
 	defer cancel()
@@ -223,9 +216,6 @@ func (h *ChatHandler) fetchMiniMaxModelsFeed(ctx context.Context, url string, he
 	return parseMiniMaxModelsFeed(body)
 }
 
-// parseMiniMaxModelsFeed reads one feed's data array: id, display_name, and
-// whatever token limits the feed states (context_length / limit.context and
-// max_output_tokens / limit.output), marked authoritative when present.
 func parseMiniMaxModelsFeed(body []byte) []LiveModel {
 	var payload struct {
 		Data []map[string]any `json:"data"`

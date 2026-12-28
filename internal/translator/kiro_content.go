@@ -276,8 +276,6 @@ func kiroImageBlock(mediaType, base64Data string) map[string]any {
 	}
 }
 
-// kiroStampModelIDs backfills modelId on history user turns (Kiro rejects
-// turns without it) and drops empty tool contexts.
 func kiroStampModelIDs(history []map[string]any, model string) {
 	for _, turn := range history {
 		uim, ok := turn["userInputMessage"].(map[string]any)
@@ -293,8 +291,6 @@ func kiroStampModelIDs(history []map[string]any, model string) {
 	}
 }
 
-// kiroApplyContentPrefix prepends the system/time context to the current user
-// turn, because a top-level systemPrompt is rejected by the gateway.
 func kiroApplyContentPrefix(current map[string]any, prefix string) string {
 	if prefix == "" {
 		if s, ok := current["content"].(string); ok {
@@ -306,9 +302,6 @@ func kiroApplyContentPrefix(current map[string]any, prefix string) string {
 	return prefix + "\n\n" + existing
 }
 
-// mergeKiroConsecutiveUsers folds adjacent user turns into one; Kiro requires
-// strict user/assistant alternation. Tool results and images are carried over
-// so nothing is silently dropped.
 func mergeKiroConsecutiveUsers(history []map[string]any) []map[string]any {
 	var merged []map[string]any
 	for _, turn := range history {

@@ -27,10 +27,6 @@ import (
 	internalproxy "9router/proxy/internal/proxy"
 )
 
-// forwardRequestParams bundles tryForwardWithConnection inputs. Ten positional
-// params (including two adjacent bools) made call sites unreadable and
-// extension error-prone; named fields fix the call sites while the function
-// body intentionally keeps short local aliases.
 type forwardRequestParams struct {
 	Ctx               context.Context
 	W                 http.ResponseWriter
@@ -52,9 +48,6 @@ type forwardRequestParams struct {
 	PrefixHash        string
 }
 
-// streamNoteWriter wraps an io.Writer and stamps each non-empty write with the
-// current time via note, so every streamed chunk is timed for gap/rate metrics.
-// A nil note is a no-op.
 type streamNoteWriter struct {
 	w    io.Writer
 	note func(time.Time)
@@ -71,16 +64,6 @@ func (s *streamNoteWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-// resolveExecutor returns the executor that owns a provider, falling back to
-// the Responses lane forwarder for a custom openai-compatible node.
-//
-// executorFor is an exact lookup, and a custom node's id is dynamic
-// ("openai-compatible-responses-<suffix>"), so no registered executor can
-// claim it. A node whose stored apiType is "responses" therefore reached the
-// generic chat forwarder, which posts messages[] and nested tools to an
-// endpoint that accepts only input[] and flat tools ("function tool name is
-// required"). The fallback is consulted only when no executor matched, so
-// codex, grok-cli, muse, opencode* and custom-JSON nodes keep their own.
 func resolveExecutor(
 	provider, wireModel string,
 	cfg *providers.ProviderConfig,
@@ -99,13 +82,8 @@ func resolveExecutor(
 	return nil
 }
 
-// antigravityTOSSafeBody is the fixed replacement for a structured Antigravity
-// ToS verdict body, so an appeal token cannot reach logs, traces, or stored
-// attempt diagnostics.
 const antigravityTOSSafeBody = `{"error":{"code":403,"status":"PERMISSION_DENIED","message":"Antigravity account unavailable due to a terms of service violation","details":[{"reason":"TOS_VIOLATION"}]}}`
 
-// redactStructuredTOSError returns err unchanged unless it is a structured
-// Antigravity ToS verdict, in which case it returns a copy with a fixed body.
 func redactStructuredTOSError(provider string, err error) error {
 	var ue *upstreamError
 	if provider != "antigravity" || !errors.As(err, &ue) || !providers.IsAntigravityStructuredTOS(ue.StatusCode, ue.Body) {
@@ -416,6 +394,9 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 
 	if isAnthropic || upstreamClaude {
 		pipedBody = executor.SanitizeClaudeThinkingBody(pipedBody)
+		if isAnthropic {
+			pipedBody = translator.NeutralizeClaudeOpenCodeEnvBlock(pipedBody)
+		}
 	}
 
 	// Drop the parameter combinations Anthropic answers with HTTP 400 (a
@@ -738,6 +719,19 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 		pipedBody = sanitizeOutboundToolSchemas(pipedBody, provider)
 	}
 
+	// Kado (commercial keys) requires a stable per-user safety_identifier in
+	// the body or answers 400 before inference. A client body never carries
+	// one, so stamp it here — the last body-shaping point before dispatch,
+	// after every converter that could drop it — derived from the downstream
+	// API key (falling back to the connection) so one client key keeps one
+	// identity across turns and Kado's per-user limits account correctly.
+	if provider == "kado" {
+		kadoKeyID := ""
+		if k := requestKeyFromContext(ctx); k != nil {
+			kadoKeyID = k.ID
+		}
+		pipedBody = executor.EnsureKadoSafetyIdentifier(pipedBody, kadoKeyID, connectionID)
+	}
 	start := time.Now()
 	metrics := &streamMetrics{}
 	var fwdErr error
@@ -1329,7 +1323,10 @@ func (h *ChatHandler) tryForwardWithConnection(f forwardRequestParams) error {
 	// A transport failure carries no status; it is charged as 503, which is the
 	// same verdict the provider breaker in forward.go gives it, and its scope
 	// is provider, so the classification drops it before anything is counted.
-	if errors.As(fwdErr, &ue) && !ue.Local && !isClientCanceled(ctx, fwdErr) {
+	//
+	// A Codex plan refusal is the account's, although it is spelled
+	// model_not_found: the pair is shared by accounts that do hold the model.
+	if errors.As(fwdErr, &ue) && !ue.Local && !isClientCanceled(ctx, fwdErr) && !isCodexEntitlementRefusal(provider, model, ue) {
 		modelBreakerFailure(provider, model, ue.StatusCode, ue.Body)
 	}
 	// A client that hung up is not an upstream failure. Returning the raw error

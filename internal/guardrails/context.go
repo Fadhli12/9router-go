@@ -4,15 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+
+	"9router/proxy/internal/handlerutil"
 )
 
-// policyCtxKey carries the resolved response policy on the request context.
-//
-// The executors are shared by every provider and every API key, so a policy
-// cannot live in their signatures — it would have to be threaded through every
-// call site, and each of them would be a place to forget. The context is
-// already the one thing a request carries into all of them, so the resolved
-// policy travels on it and each response path reads it where it writes.
 type policyCtxKey struct{}
 
 // Policy is the response policy governing one request, together with the audit
@@ -26,7 +21,6 @@ type Policy struct {
 	MaskAllow map[string]struct{}
 }
 
-// disabledCtxKey carries the global kill-switch.
 type disabledCtxKey struct{}
 
 // WithSwitch records the global kill-switch on the context so every tap
@@ -74,8 +68,6 @@ func PolicyFrom(ctx context.Context) *Policy {
 // patterns an install runs.
 var ErrBlocked = errors.New(BlockedMessage)
 
-// AuditDecision records one decision against the request's policy. A policy
-// without a sink still enforces; it just leaves no trail.
 func (p *Policy) AuditDecision(d *Decision) {
 	if p == nil || p.Audit == nil || d == nil {
 		return
@@ -95,7 +87,7 @@ func ApplyBuffered(ctx context.Context, body []byte) ([]byte, error) {
 	p := PolicyFrom(ctx)
 	out := body
 	if p != nil && p.Engine.Enabled() && len(body) != 0 {
-		filtered, decision := ScanResponseBody(p.Engine, body, p.MaskAllow)
+		filtered, decision := ScanResponseBodyRestore(p.Engine, body, p.MaskAllow, MaskRestoreFor(handlerutil.GetSessionID(ctx)))
 		// A decision that found anything is reported, not only one that
 		// rewrote or refused: log_only and warn exist to record what they saw, so
 		// skipping the sink for them is the one outcome those actions cannot
@@ -148,6 +140,10 @@ func ApplyOutbound(ctx context.Context, w http.ResponseWriter, format StreamForm
 		// the stream ends: the text is accumulated as the frames arrive and
 		// validated once nothing can extend it.
 		out.schema = ResponseSchemaFrom(ctx)
+		if restore := MaskRestoreFor(handlerutil.GetSessionID(ctx)); len(restore) > 0 {
+			out.restore = restore
+			out.maskAllow = allowUnion(out.maskAllow, restoreValues(restore))
+		}
 	}
 	return out
 }

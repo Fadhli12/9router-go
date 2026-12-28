@@ -14,18 +14,12 @@ import (
 	"9router/proxy/internal/db"
 )
 
-// retryInfoBody is the shape Google answers a spent Gemini/Antigravity quota
-// with: the wait rides on a google.rpc.RetryInfo detail, not on a field the
-// router already parsed.
 func retryInfoBody(delay string) string {
 	return `{"error":{"code":429,"message":"Resource has been exhausted","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"` + delay + `"}]}}`
 }
 
-// rateLimitedBody carries a 429 with no wait instruction at all.
 const rateLimitedBody = `{"error":{"message":"rate limited"}}`
 
-// isoRetryAfterBody carries the wait as an absolute timestamp, the shape
-// extractRetryAfter has always understood.
 func isoRetryAfterBody(d time.Duration) string {
 	return retryAfterBody(time.Now(), d)
 }

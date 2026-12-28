@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/handlerutil"
+	"9router/proxy/internal/outboundproxy"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/oauth"
 )
@@ -109,8 +110,6 @@ type probeOutcome struct {
 	appealURL string // Google appeal link for a TOS-banned Antigravity account
 }
 
-// connectionProbeDo performs the outbound request of a connection test.
-// Package-level so tests can stub the network, mirroring validateProbeDo.
 var connectionProbeDo = func(ctx context.Context, client *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, connectionProbeTimeout)
 	defer cancel()
@@ -132,7 +131,7 @@ var connectionProbeDo = func(ctx context.Context, client *http.Client, method, r
 		req.Header.Set(k, v)
 	}
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Transport: outboundproxy.Wrap(nil)}
 	}
 	resp, err := client.Do(req)
 	if isProxyFailure(err, resp) {
@@ -178,7 +177,6 @@ type oauthProbeConfig struct {
 	noAuth          bool
 }
 
-// oauthProbeConfigs is the per-provider OAuth probe matrix.
 var oauthProbeConfigs = map[string]oauthProbeConfig{
 	"claude": {checkExpiry: true, refreshable: true},
 	"codex": {

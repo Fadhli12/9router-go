@@ -8,6 +8,7 @@ import (
 	"9router/proxy/internal/handlers/shared"
 	"9router/proxy/internal/models"
 	"9router/proxy/internal/providers"
+	"9router/proxy/internal/thinking"
 	"9router/proxy/internal/translator"
 )
 
@@ -33,11 +34,15 @@ func codexAccountServesModel(conn *models.ProviderConnection, model string) bool
 	if len(enabled) == 0 {
 		return true
 	}
+	// "(fast)" and other suffixes are request overrides, not model ids: the
+	// account pin lists base ids, so compare against the suffix-free name.
+	base, _ := thinking.ParseSuffix(model)
+	if slices.Contains(enabled, base) {
+		return true
+	}
 	return slices.Contains(enabled, model)
 }
 
-// filterConnectionsByEnabledModels drops the codex accounts that cannot serve
-// the requested model, keeping every other provider's rows untouched.
 func filterConnectionsByEnabledModels(provider string, conns []*models.ProviderConnection, model string) []*models.ProviderConnection {
 	if provider != "codex" || model == "" {
 		return conns
@@ -100,11 +105,6 @@ func filterAzureDeploymentPools(provider string, conns []*models.ProviderConnect
 	return kept
 }
 
-// filterExpiredQoderConnections drops qoder/qoder-cn/qoder-team connections
-// whose persisted token expiry has passed. Qoder device tokens carry no
-// refresh grant, so an expired credential is terminal and must not be selected
-// for a request. Rows with no expiry (legacy logins) are kept; every other
-// provider is untouched.
 func filterExpiredQoderConnections(provider string, conns []*models.ProviderConnection) []*models.ProviderConnection {
 	if provider != "qoder" && provider != "qoder-cn" && provider != "qoder-team" {
 		return conns
@@ -128,7 +128,6 @@ func filterExpiredQoderConnections(provider string, conns []*models.ProviderConn
 	return kept
 }
 
-// filterConnectionsForServiceKind keeps only connections whose media capability allows serviceKind.
 func filterConnectionsForServiceKind(conns []*models.ProviderConnection, serviceKind string) []*models.ProviderConnection {
 	if serviceKind == "" {
 		return conns
@@ -163,8 +162,6 @@ func filterConnectionsForModel(provider string, connections []*models.ProviderCo
 	return filtered
 }
 
-// canonicalLockModel normalizes model names for providers sharing a backend
-// quota/capacity pool (such as Antigravity gemini-3.8-flash-low/high -> gemini-3.8-flash-tiered).
 func canonicalLockModel(provider, model string) string {
 	if model == "" {
 		return ""

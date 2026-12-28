@@ -13,7 +13,6 @@ import (
 	"9router/proxy/internal/db"
 )
 
-// budgetComboDB builds a repo whose settings carry one combo budget.
 func budgetComboDB(t *testing.T, budgetJSON string) *db.Repo {
 	t.Helper()
 	database, cleanup := setupChatTestDB(t)

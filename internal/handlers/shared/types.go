@@ -97,8 +97,6 @@ type ConnectionData struct {
 	Provider string `json:"-"`
 }
 
-// IsMediaActive reports whether the connection data permits media routing for the service kind.
-// Defaults to true when unspecified for backward compatibility.
 func (c *ConnectionData) IsMediaActive(serviceKind ...string) bool {
 	if c == nil {
 		return false
@@ -177,7 +175,6 @@ type UsageLogInfo struct {
 	RTKCategoryCounts string
 }
 
-// AccountLabel returns a human-readable account identifier (email, name, or connection ID).
 func (u *UsageLogInfo) AccountLabel() string {
 	if u.ConnEmail != "" {
 		return u.ConnEmail
@@ -191,10 +188,6 @@ func (u *UsageLogInfo) AccountLabel() string {
 	return "Default"
 }
 
-// ConnIdentityKV returns the log key/value pairs naming the account behind a
-// request. A request with no stored connection (a no-auth provider dialled
-// directly) is reported as "Public / Direct" rather than as an empty field, so
-// a reader can always tell "which account" apart from "no account".
 func (u *UsageLogInfo) ConnIdentityKV() []any {
 	kv := make([]any, 0, 8)
 	if u.ConnectionID != "" {
@@ -227,7 +220,6 @@ type ResponseBuf struct {
 	done bool
 }
 
-// Write appends p up to the cap, dropping anything beyond it.
 func (b *ResponseBuf) Write(p []byte) (int, error) {
 	if b.done {
 		return len(p), nil
@@ -246,22 +238,18 @@ func (b *ResponseBuf) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// String returns the captured content.
 func (b *ResponseBuf) String() string {
 	return string(b.buf)
 }
 
-// Len returns the number of captured bytes.
 func (b *ResponseBuf) Len() int {
 	return len(b.buf)
 }
 
-// Bytes returns the captured slice.
 func (b *ResponseBuf) Bytes() []byte {
 	return b.buf
 }
 
-// Reset releases the accumulated buffer memory and resets the done flag.
 func (b *ResponseBuf) Reset() {
 	b.buf = nil
 	b.done = false
@@ -284,9 +272,6 @@ type StreamMetrics struct {
 	mu           sync.Mutex
 }
 
-// NoteOutput records one streamed chunk arriving at now, updating the first
-// token time, last token time and the max inter-token gap. Safe for concurrent
-// callers; a nil receiver is a no-op.
 func (m *StreamMetrics) NoteOutput(now time.Time) {
 	if m == nil {
 		return
@@ -301,8 +286,6 @@ func (m *StreamMetrics) NoteOutput(now time.Time) {
 	m.LastToken = now
 }
 
-// ElapsedMs returns the ms from the first streamed chunk to the last, or zero
-// when nothing was streamed.
 func (m *StreamMetrics) ElapsedMs() int64 {
 	if m == nil {
 		return 0
@@ -312,8 +295,6 @@ func (m *StreamMetrics) ElapsedMs() int64 {
 	return m.elapsedMsLocked()
 }
 
-// TokPerSec returns output tokens per second of streamed generation, or zero
-// when nothing was streamed or no time elapsed.
 func (m *StreamMetrics) TokPerSec() float64 {
 	if m == nil {
 		return 0
@@ -329,7 +310,6 @@ func (m *StreamMetrics) TokPerSec() float64 {
 	return 0
 }
 
-// elapsedMsLocked is ElapsedMs with the lock already held.
 func (m *StreamMetrics) elapsedMsLocked() int64 {
 	if m.FirstToken.IsZero() || m.LastToken.IsZero() {
 		return 0

@@ -27,9 +27,6 @@ func NewEngine(detectors []string, action Action) *Engine {
 	return &Engine{detectors: resolveDetectorNames(detectors), action: action}
 }
 
-// detectorGroups maps a detector name to the group it runs in. The detectors are
-// declared in three lists and the engine runs lists, so a request naming a single
-// detector has to be resolved to its list or it matches nothing.
 var detectorGroups = func() map[string]string {
 	out := map[string]string{}
 	for group, list := range map[string][]detector{
@@ -44,18 +41,6 @@ var detectorGroups = func() map[string]string {
 	return out
 }()
 
-// resolveDetectorNames widens what NewEngine accepts.
-//
-// The engine runs detector GROUPS — pii, injection, secrets — because the
-// detectors are declared in lists. An operator who names one detector, as the
-// settings surface invites them to, got an engine that ran nothing at all: the
-// name matched no group and every group's run was skipped. That is a silent
-// failure, the worst kind for a security policy, so a name is now resolved to the
-// group it belongs to and both spellings work.
-//
-// A group name passes through, and a name that is neither a group nor a known
-// detector passes through too, so an unknown spelling fails loudly elsewhere
-// rather than being quietly dropped here.
 func resolveDetectorNames(names []string) []string {
 	if len(names) == 0 {
 		return names
@@ -107,8 +92,6 @@ func NewEngineWithCustom(detectors []string, action Action, customPatterns []Cus
 	return e
 }
 
-// Enabled reports whether the engine runs anything at all. A disabled engine
-// must not rewrite content, so callers check this before touching a body.
 func (e *Engine) Enabled() bool {
 	return e != nil && (len(e.detectors) > 0 || len(e.customDetectors) > 0) && e.action != ActionAllow
 }
@@ -122,21 +105,31 @@ func (e *Engine) runs(name string) bool {
 	return false
 }
 
-// Scan evaluates text and returns the decision.
-//
-// Findings from every enabled detector are collected before the action is
-// applied, so one decision covers the whole message and the audit log records
-// everything that matched rather than only what stopped it.
 func (e *Engine) Scan(text string) *Decision {
-	return e.scanWith(text, nil)
+	return e.scanWithRestore(text, nil, nil)
 }
 
-// scanWith is Scan with an optional restore set: values the inbound tap
-// already masked for this request are replaced with themselves on the way
-// out, so a reply that echoes one of them back is restored rather than
-// masked a second time (#2189). A value the provider produced on its own is
-// not in the set and stays masked.
 func (e *Engine) scanWith(text string, allow map[string]struct{}) *Decision {
+	return e.scanWithRestore(text, allow, nil)
+}
+
+func (e *Engine) scanWithRestore(text string, allow map[string]struct{}, restore map[string]string) *Decision {
+	if !e.Enabled() || text == "" {
+		return &Decision{Action: ActionAllow}
+	}
+	if len(restore) > 0 {
+		if restored, values, changed := restoreText(text, restore); changed {
+			d := e.scanDetected(restored, allowUnion(allow, values))
+			if !d.Blocked() && !d.WasMutated() {
+				d.Mutated = restored
+			}
+			return d
+		}
+	}
+	return e.scanDetected(text, allow)
+}
+
+func (e *Engine) scanDetected(text string, allow map[string]struct{}) *Decision {
 	if !e.Enabled() || text == "" {
 		return &Decision{Action: ActionAllow}
 	}
@@ -155,6 +148,9 @@ func (e *Engine) scanWith(text string, allow map[string]struct{}) *Decision {
 		for _, f := range run(e.customDetectors, text) {
 			if repl, ok := e.customReplacements[f.Detector]; ok && repl != "" {
 				f.Redacted = repl
+				if e.action == ActionMask {
+					f.Redacted = valuePlaceholder(f.Detector, text[f.Start:f.End])
+				}
 			}
 			findings = append(findings, f)
 		}
@@ -176,28 +172,24 @@ func (e *Engine) scanWith(text string, allow map[string]struct{}) *Decision {
 
 	d := &Decision{Action: e.action, Findings: findings}
 	if e.action == ActionMask {
-		if mutated, applied := maskFindings(text, findings); mutated != text {
+		if mutated, applied, pairs := maskFindings(text, findings); mutated != text {
 			d.Mutated = mutated
 			d.Masked = applied
+			d.Restore = pairs
 		}
 	}
 	return d
 }
 
-// ScanJSON walks a decoded request or response payload and applies the engine
-// to every string value it finds, returning the mutated payload.
-//
-// It is used for the inbound tap: the caller has already parsed the body, so
-// rewriting the strings in place avoids re-serialising arbitrary structures
-// the gateway does not understand. A non-object, non-array payload is scanned
-// as a plain string.
 func (e *Engine) ScanJSON(payload any) (any, *Decision) {
 	return e.ScanJSONAllow(payload, nil)
 }
 
-// ScanJSONAllow is ScanJSON with an optional restore set: values the inbound
-// tap masked for this request pass through the response tap unmasked (#2189).
 func (e *Engine) ScanJSONAllow(payload any, allow map[string]struct{}) (any, *Decision) {
+	return e.scanJSONAllow(payload, allow, nil)
+}
+
+func (e *Engine) scanJSONAllow(payload any, allow map[string]struct{}, restore map[string]string) (any, *Decision) {
 	if !e.Enabled() {
 		return payload, &Decision{Action: ActionAllow}
 	}
@@ -205,16 +197,18 @@ func (e *Engine) ScanJSONAllow(payload any, allow map[string]struct{}) (any, *De
 	worst := ActionAllow
 	var all []Finding
 	var maskedValues []string
+	var restorePairs map[string]string
 	var mutated bool
 
 	var walk func(v any) any
 	walk = func(v any) any {
 		switch t := v.(type) {
 		case string:
-			d := e.scanWith(t, allow)
+			d := e.scanWithRestore(t, allow, restore)
 			worst = StrictestAction(worst, d.Action)
 			all = append(all, d.Findings...)
 			maskedValues = append(maskedValues, d.Masked...)
+			restorePairs = mergeRestorePairs(restorePairs, d.Restore)
 			if d.WasMutated() {
 				mutated = true
 				return d.Mutated
@@ -230,19 +224,32 @@ func (e *Engine) ScanJSONAllow(payload any, allow map[string]struct{}) (any, *De
 				// shortens the join, and slicing at the original key length
 				// then runs past the end of the shortened text.
 				if s, ok := val.(string); ok {
+					rs := s
+					var values []string
+					if len(restore) > 0 {
+						rs, values, _ = restoreText(s, restore)
+					}
+					rewritten := rs != s
+					maskedRewrote := false
 					prefix := len(k) + len(": ")
-					d := e.scanWith(k+": "+s, allow)
+					d := e.scanWith(k+": "+rs, allowUnion(allow, values))
 					worst = StrictestAction(worst, d.Action)
 					findings, spans := splitMapFindings(prefix, d.Findings)
 					all = append(all, findings...)
 					// d.Masked already covers these spans from the joined scan;
 					// only the value-only re-mask's applied list is kept here.
 					if d.Action == ActionMask {
-						if masked, applied := maskFindings(s, spans); masked != s {
+						if masked, applied, pairs := maskFindings(rs, spans); masked != rs {
 							mutated = true
+							maskedRewrote = true
 							t[k] = masked
 							maskedValues = append(maskedValues, applied...)
+							restorePairs = mergeRestorePairs(restorePairs, pairs)
 						}
+					}
+					if rewritten && !maskedRewrote {
+						mutated = true
+						t[k] = rs
 					}
 					continue
 				}
@@ -260,10 +267,10 @@ func (e *Engine) ScanJSONAllow(payload any, allow map[string]struct{}) (any, *De
 	}
 
 	out := walk(payload)
-	if len(all) == 0 {
+	if len(all) == 0 && !mutated {
 		return out, &Decision{Action: ActionAllow}
 	}
-	return out, &Decision{Action: worst, Findings: all, Masked: maskedValues, Mutated: boolMutated(mutated)}
+	return out, &Decision{Action: worst, Findings: all, Masked: maskedValues, Mutated: boolMutated(mutated), Restore: restorePairs}
 }
 
 func boolMutated(b bool) string {
@@ -273,22 +280,6 @@ func boolMutated(b bool) string {
 	return ""
 }
 
-// splitMapFindings splits the findings of a map value that was scanned
-// together with its key into the audit entries and the mask spans.
-//
-// The findings carry offsets into the joined "key: value" text, so the key's
-// own matches and the value's matches have to be told apart before anything
-// is rewritten: a match inside the key says nothing about the value's bytes,
-// and a match that starts in the key and runs into the value — the labelled
-// detector firing on "client_secret: <value>" — redacts only the value's half
-// of it, because the label itself stays in the key.
-//
-// Key matches keep their key-relative offsets in the audit entries but never
-// become mask spans: a JSON key is request structure, and renaming it would
-// change the shape of the request the provider receives. Value matches are
-// rebased onto the value. Spans are ordered widest-first at the same start, so
-// the span covering more of the value wins the overlap instead of leaving a
-// tail of it unmasked.
 func splitMapFindings(prefix int, findings []Finding) ([]Finding, []Finding) {
 	if len(findings) == 0 {
 		return nil, nil

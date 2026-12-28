@@ -11,13 +11,12 @@ import (
 	"time"
 
 	"9router/proxy/internal/models"
+	"9router/proxy/internal/outboundproxy"
 	"9router/proxy/internal/providers"
 	"9router/proxy/internal/proxy/executor"
 	"9router/proxy/internal/proxy/oauth"
 )
 
-// probeOAuthConnection ports testOAuthConnection, including the gemini-cli /
-// antigravity cloud-code probe and cline's users/me probe.
 func (h *DashboardHandler) probeOAuthConnection(ctx context.Context, conn *models.ProviderConnection, data connectionProbeData, client *http.Client) probeOutcome {
 	provider := providers.ResolveAlias(conn.Provider)
 	cfg, ok := oauthProbeConfigs[provider]
@@ -111,7 +110,6 @@ func (h *DashboardHandler) probeOAuthConnection(ctx context.Context, conn *model
 	return h.probeOAuthEndpoint(ctx, conn.ID, provider, cfg, client, accessToken, refreshed, tokens, data)
 }
 
-// probeOAuthEndpoint runs the generic configured probe plus the 401 retry path.
 func (h *DashboardHandler) probeOAuthEndpoint(ctx context.Context, connectionID, provider string, cfg oauthProbeConfig, client *http.Client, accessToken string, refreshed bool, tokens *oauth.TokenResult, data connectionProbeData) probeOutcome {
 	attempt := runOAuthProbe(ctx, cfg, client, accessToken, data)
 	if attempt.valid {
@@ -137,7 +135,6 @@ func (h *DashboardHandler) probeOAuthEndpoint(ctx context.Context, connectionID,
 	return probeOutcome{message: attempt.message, refreshed: refreshed, tokens: tokens}
 }
 
-// probeCline ports the cline branch: probe users/me, refresh on 401, retry.
 func (h *DashboardHandler) probeCline(ctx context.Context, connectionID string, data connectionProbeData, client *http.Client, accessToken string, refreshed bool, tokens *oauth.TokenResult) probeOutcome {
 	try := func(token string) probeOutcome {
 		// JWT-only workos: prefix (parity with upstream
@@ -249,7 +246,6 @@ func (h *DashboardHandler) probeFreebuff(ctx context.Context, conn *models.Provi
 	return probeOutcome{valid: true}
 }
 
-// oauthProbeAttempt is one classified probe answer.
 type oauthProbeAttempt struct {
 	valid     bool
 	status    int
@@ -300,7 +296,6 @@ func runOAuthProbe(ctx context.Context, cfg oauthProbeConfig, client *http.Clien
 	return classifyOAuthProbe(status, cfg)
 }
 
-// classifyOAuthProbe ports classifyOAuthProbeResult.
 func classifyOAuthProbe(status int, cfg oauthProbeConfig) oauthProbeAttempt {
 	ok := status >= 200 && status < 300
 	accepted := ok
@@ -330,7 +325,6 @@ func classifyOAuthProbe(status int, cfg oauthProbeConfig) oauthProbeAttempt {
 	return oauthProbeAttempt{valid: true, status: status}
 }
 
-// probeCloudCodeAssist ports probeCloudCodeAssistAccess.
 func probeCloudCodeAssist(ctx context.Context, client *http.Client, provider, accessToken string) oauthProbeAttempt {
 	userAgent := "google-api-nodejs-client/9.15.1 gemini-cli/0.34.0"
 	if provider == "antigravity" || provider == "agy" {
@@ -368,7 +362,7 @@ func (h *DashboardHandler) refreshConnectionToken(ctx context.Context, connectio
 		return nil
 	}
 	if client == nil {
-		client = &http.Client{Timeout: connectionProbeTimeout}
+		client = &http.Client{Timeout: connectionProbeTimeout, Transport: outboundproxy.Wrap(nil)}
 	}
 	var result *oauth.TokenResult
 	err := oauth.WithRefreshLock(connectionID, func() error {

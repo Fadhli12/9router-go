@@ -1,10 +1,9 @@
 package executor
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 
+	"9router/proxy/internal/keyedhash"
 	"9router/proxy/internal/providers"
 )
 
@@ -191,8 +190,6 @@ func convertToolChoiceToClaude(tc any) any {
 	}
 }
 
-// hasClaudeTools reports whether the body still declares at least one tool.
-// A policy about calling tools is meaningless without any.
 func hasClaudeTools(reqMap map[string]any) bool {
 	tools, ok := reqMap["tools"].([]any)
 	return ok && len(tools) > 0
@@ -214,7 +211,7 @@ func withDisabledParallelToolUse(tc any) map[string]any {
 // sanitizeToolUseID returns a tool id valid for the Anthropic Messages API
 // (must match ^[a-zA-Z0-9_-]+$). Ids from other upstreams (e.g. Gemini
 // function-call history translated to OpenAI format) may contain other
-// characters; those are rewritten deterministically as "toolu_<sha256>" so
+// characters; those are rewritten deterministically using a keyed digest so
 // the same id always maps to the same replacement, keeping tool_use and
 // tool_result blocks paired. mapping must be shared across the whole request.
 func sanitizeToolUseID(id string, mapping map[string]string) string {
@@ -236,8 +233,7 @@ func sanitizeToolUseID(id string, mapping map[string]string) string {
 		mapping[id] = id
 		return id
 	}
-	sum := sha256.Sum256([]byte(id))
-	newID := "toolu_" + hex.EncodeToString(sum[:])[:24]
+	newID := "toolu_" + keyedhash.StableHex([]byte(id))[:24]
 	mapping[id] = newID
 	return newID
 }

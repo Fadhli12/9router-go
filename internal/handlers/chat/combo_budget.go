@@ -28,7 +28,6 @@ const (
 	DefaultBudgetWindowMs = 60 * 60 * 1000
 )
 
-// budgetWindow returns the configured window in milliseconds.
 func budgetWindow(cfg db.ComboStrategy) int {
 	if cfg.BudgetWindowMs > 0 {
 		return cfg.BudgetWindowMs
@@ -36,7 +35,6 @@ func budgetWindow(cfg db.ComboStrategy) int {
 	return DefaultBudgetWindowMs
 }
 
-// comboBudgetKey separates one combo's counter from another's.
 func comboBudgetKey(comboName string) string {
 	if comboName == "" {
 		return "__default__"

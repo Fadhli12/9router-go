@@ -1,6 +1,8 @@
 package chat
 
 import (
+	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"strings"
@@ -60,9 +62,6 @@ func hasModelToken(m, token string) bool {
 	return false
 }
 
-// normalizeModelFamily groups models into families so multi-model sessions (e.g., Sonnet vs Haiku)
-// do not cause eviction thrashing when accounts have different model capabilities.
-// Uses token-boundary matching so substrings like "gemini" do not falsely match "mini".
 func normalizeModelFamily(model string) string {
 	m := strings.ToLower(strings.TrimSpace(model))
 	if idx := strings.Index(m, "/"); idx >= 0 {
@@ -92,20 +91,24 @@ func normalizeModelFamily(model string) string {
 	return m
 }
 
-// hashSessionID truncates and hashes client-supplied session identifiers to bound
-// map key memory on constrained environments (such as 1-vCPU targets).
 func hashSessionID(sessionID string) string {
 	s := strings.TrimSpace(sessionID)
 	if len(s) > 64 {
-		h := sha256.Sum256([]byte(s))
-		return hex.EncodeToString(h[:])
+		mac := hmac.New(sha256.New, sessionAffinityHashKey())
+		_, _ = mac.Write([]byte(s))
+		return hex.EncodeToString(mac.Sum(nil))
 	}
 	return s
 }
 
-// isAffinityEligibleStrategy reports whether a rotation strategy participates in session affinity.
-// Session affinity is designed for multi-account load balancing ("round-robin" and "sticky").
-// "random" is explicitly excluded so callers desiring per-request randomness do not get pinned.
+// sessionAffinityHashKey is a process-local HMAC key: the affinity store is
+// in-memory, so the key resets with it.
+var sessionAffinityHashKey = sync.OnceValue(func() []byte {
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
+	return key
+})
+
 func isAffinityEligibleStrategy(strategy string) bool {
 	switch strings.ToLower(strings.TrimSpace(strategy)) {
 	case "round-robin", "roundrobin", "sticky":
@@ -119,7 +122,6 @@ func affinityKey(provider, model, sessionID string) string {
 	return strings.ToLower(strings.TrimSpace(provider)) + ":" + normalizeModelFamily(model) + ":" + hashSessionID(sessionID)
 }
 
-// Get returns the pinned connection ID for the given provider, model, and session ID if still active.
 func (s *SessionAffinityStore) Get(provider, model, sessionID string) (string, bool) {
 	if s == nil || sessionID == "" {
 		return "", false
@@ -142,15 +144,10 @@ func (s *SessionAffinityStore) Get(provider, model, sessionID string) (string, b
 	return b.connectionID, true
 }
 
-// BindPinned is Bind for a conversation-bound provider: the binding records
-// which account opened the conversation and survives account parks and the
-// idle TTL for the life of the process (see sessionBinding.pinned). It is
-// still capacity-bounded with the rest of the store.
 func (s *SessionAffinityStore) BindPinned(provider, model, sessionID, connectionID string) {
 	s.bind(provider, model, sessionID, connectionID, true)
 }
 
-// Bind assigns a session to a connection ID, evicting the oldest entry if capacity is exceeded.
 func (s *SessionAffinityStore) Bind(provider, model, sessionID, connectionID string) {
 	s.bind(provider, model, sessionID, connectionID, false)
 }
@@ -231,10 +228,6 @@ func (s *SessionAffinityStore) Evict(provider, model, sessionID string) {
 	s.mu.Unlock()
 }
 
-// EvictConnection removes all session bindings pointing to the given connection ID
-// (called when an account encounters 429 rate limit or enters cooldown).
-// Pinned conversation bindings survive: a park says the account is busy
-// now, not that another account owns its conversations.
 func (s *SessionAffinityStore) EvictConnection(connectionID string) {
 	if s == nil || connectionID == "" {
 		return

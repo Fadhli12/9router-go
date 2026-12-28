@@ -251,6 +251,12 @@ func TranslateOpenAIToGeminiWithSession(openaiBody []byte, sessionID string, api
 		}
 	}
 
+	// Imported tool history (upstream decolua/9router@3d81a6f66): the first
+	// unsigned functionCall of a model turn answered by the next turn gets
+	// Google's documented marker instead of the AG placeholder, on the models
+	// Google documents it for.
+	completeImportedToolHistory(req.Contents, geminiToolFallback(oreq.Model))
+
 	// Normalize Gemini contents: merge adjacent same-role messages, strip empty parts,
 	// and ensure first turn is "user" (parity with decolua/9router v0.5.75 #e7b5f09).
 	req.Contents = NormalizeGeminiContentsForModel(req.Contents, oreq.Model)
@@ -429,7 +435,6 @@ func isGemini4Model(model string) bool {
 	return strings.Contains(m, "gemini-4") || strings.Contains(m, "gemini-argon")
 }
 
-// moveFunctionResponsesLast places all functionResponse parts at the end of the parts array for Gemini 4 models.
 func moveFunctionResponsesLast(parts []GeminiPart) []GeminiPart {
 	var nonResp []GeminiPart
 	var resp []GeminiPart
@@ -454,10 +459,6 @@ func extractThoughtSig(id string) string {
 	return ""
 }
 
-// geminiCleanToolCallID drops the "__ts__<sig>" transport suffix from a tool
-// call id, leaving the id the client actually sees. The suffix is a 9router-go
-// encoding for carrying a thought signature back to Gemini, so it must never
-// reach the wire nor appear on one side of a call/response pair only.
 func geminiCleanToolCallID(id string) string {
 	if ts := strings.LastIndex(id, "__ts__"); ts != -1 {
 		return id[:ts]
@@ -480,10 +481,6 @@ func newToolCallIDUniquifier() *toolCallIDUniquifier {
 	return &toolCallIDUniquifier{used: make(map[string]bool)}
 }
 
-// next returns an id unique among those already handed out. The state is
-// deliberately NOT a map from id to a fixed replacement: two calls sharing an
-// id must end up with two DIFFERENT emitted ids, so each call takes the next
-// free slot rather than looking up a memoised answer.
 func (u *toolCallIDUniquifier) next(id string) string {
 	if id == "" {
 		return id

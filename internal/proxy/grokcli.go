@@ -266,9 +266,6 @@ var kiroServiceRegions = map[string]map[string]bool{
 	"codewhisperer": {"us-east-1": true},
 }
 
-// kiroEndpoints returns the ordered gateway list: Amazon surfaces first (q.*
-// before the legacy codewhisperer host), then the Kiro IDE gateway, with the
-// AWS hosts regionalized to the account's own region if served.
 func kiroEndpoints(cfg *providers.ProviderConfig, psd map[string]any) []string {
 	region, _ := psd["region"].(string)
 	region = strings.TrimSpace(region)

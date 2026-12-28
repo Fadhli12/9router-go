@@ -171,13 +171,6 @@ func applyComboStrategies(s *SettingsData, raw map[string]any) {
 	}
 }
 
-// applyProviderStrategies reads the per-provider strategy map.
-//
-// The two rotations are carried separately: the provider card saves pool
-// rotation to `rotateStrategy` and connection rotation to `fallbackStrategy`,
-// and folding them into one field made saving either silently arm the other.
-// `proxyPoolId` pins a single pool and outranks both.
-// `stickyRoundRobinLimit` / `stickyLimit` belong to connection rotation.
 func applyProviderStrategies(s *SettingsData, raw map[string]any) {
 	ps, ok := raw["providerStrategies"].(map[string]any)
 	if !ok {
@@ -219,10 +212,6 @@ func applyProviderStrategies(s *SettingsData, raw map[string]any) {
 	}
 }
 
-// applyProviderThinking reads the per-provider reasoning overrides.
-//
-// Only a mode inside the allowed vocabulary is kept: the mode reaches
-// reasoning_effort on the wire, and a provider rejects an unknown effort.
 func applyProviderThinking(s *SettingsData, raw map[string]any) {
 	pt, ok := raw["providerThinking"].(map[string]any)
 	if !ok {
@@ -275,10 +264,6 @@ func applyCapacityAdapters(s *SettingsData, raw map[string]any) {
 	}
 }
 
-// applyProviderOverrides reads the per-provider header overrides.
-//
-// The settings blob can arrive from a backup import, so a wrong shape is
-// dropped rather than trusted.
 func applyProviderOverrides(s *SettingsData, raw map[string]any) {
 	po, ok := raw["providerOverrides"].(map[string]any)
 	if !ok {

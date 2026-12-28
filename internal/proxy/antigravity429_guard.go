@@ -2,8 +2,6 @@ package proxy
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"fmt"
@@ -15,6 +13,7 @@ import (
 	"time"
 
 	"9router/proxy/internal/headerquota"
+	"9router/proxy/internal/keyedhash"
 	"9router/proxy/internal/log"
 )
 
@@ -79,16 +78,11 @@ func antigravity429AttemptBudget() int {
 	return min(raw, antigravity429AttemptsMax)
 }
 
-// antigravityRefusalEntry is one remembered refusal: the request content is
-// blocked for this account until blockedUntil, with strikes counting repeats
-// inside the strike window.
 type antigravityRefusalEntry struct {
 	blockedUntil time.Time
 	strikes      int
 }
 
-// antigravityRefusalView is the active-block snapshot a re-send is answered
-// with.
 type antigravityRefusalView struct {
 	RemainingMS int64
 	Strikes     int
@@ -103,10 +97,6 @@ type antigravity429Guard struct {
 // Map: a block must outlive the request that earned it.
 var antigravity429GuardState = &antigravity429Guard{refusals: make(map[string]antigravityRefusalEntry)}
 
-// antigravityFingerprintRequest builds the stable key for "the same request
-// to the same account": connection + target model + request content. Per-call
-// ids (requestId, sessionId, project) are left out so a client retry of the
-// same body maps to the same key. An unparseable envelope returns "".
 func antigravityFingerprintRequest(accountID string, envelope []byte) string {
 	var outer struct {
 		Model   string `json:"model"`
@@ -134,8 +124,7 @@ func antigravityFingerprintRequest(accountID string, envelope []byte) string {
 	if err != nil {
 		return ""
 	}
-	sum := sha256.Sum256(encoded)
-	return hex.EncodeToString(sum[:])
+	return keyedhash.Hex(encoded)
 }
 
 // antigravityJSONOrNull renders an absent member as null, matching upstream's
@@ -147,9 +136,6 @@ func antigravityJSONOrNull(v jsontext.Value) jsontext.Value {
 	return v
 }
 
-// antigravityRemember429Refusal records that key spent its 429 budget.
-// hintMs is the delay Google stated (Retry-After), when it stated one; it is
-// honoured (capped at 30 min) instead of the escalating default.
 func antigravityRemember429Refusal(key string, hintMs int64) {
 	if key == "" {
 		return
@@ -198,8 +184,6 @@ func antigravityActive429Refusal(key string) (antigravityRefusalView, bool) {
 	}, true
 }
 
-// antigravityPruneRefusalsLocked drops entries whose strike window closed and
-// caps the map. Caller holds the mutex.
 func antigravityPruneRefusalsLocked(now time.Time) {
 	for key, entry := range antigravity429GuardState.refusals {
 		if entry.blockedUntil.Add(antigravityRefusalStrikeWindow).Before(now) {
@@ -223,8 +207,6 @@ func antigravityPruneRefusalsLocked(now time.Time) {
 	}
 }
 
-// antigravityRefusalReplayBody renders the local 429 for a blocked re-send,
-// in the Google error shape the pipeline already parses.
 func antigravityRefusalReplayBody(refusal antigravityRefusalView) []byte {
 	seconds := max((refusal.RemainingMS+999)/1000, 1)
 	message := fmt.Sprintf(
@@ -283,8 +265,6 @@ func antigravityRefusalReplay(ctx context.Context, sendBody []byte) *UpstreamErr
 	}
 }
 
-// antigravityRememberBare429Refusal records a bare-429 refusal for the exact
-// envelope that was sent.
 func antigravityRememberBare429Refusal(ctx context.Context, sendBody []byte, resp *http.Response) {
 	if resp == nil {
 		return

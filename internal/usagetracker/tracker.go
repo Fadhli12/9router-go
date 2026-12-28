@@ -44,6 +44,11 @@ type RecentRequest struct {
 	Status           string `json:"status"`
 	RequestedModel   string `json:"requestedModel,omitempty"`
 	ComboName        string `json:"comboName,omitempty"`
+	// Endpoint is the API surface the request hit (e.g. /v1/images/generations).
+	// Image endpoints are exempt from the recent-ring zero-token filter and
+	// minute dedup: a completed image request is billed and countable even
+	// when the upstream reports no token counts (upstream d7e1bdabb).
+	Endpoint string `json:"endpoint,omitempty"`
 	// LatencyMs is how long the request took, recorded for completed requests
 	// only: a refused member has a rejection time, not a latency, and the map
 	// must not present one as the other.
@@ -161,23 +166,15 @@ func NewTracker() *Tracker {
 	}
 }
 
-// pendingNames are the names behind one in-flight request: what the client
-// asked for, and the combo that served it when one did.
 type pendingNames struct {
 	Requested string
 	Combo     string
 }
 
-// TrackPending updates the in-flight count for a given model, provider, and connection.
 func (t *Tracker) TrackPending(model, provider, connectionID string, started bool, isError bool) {
 	t.TrackPendingRequested("", "", model, provider, connectionID, started, isError)
 }
 
-// TrackPendingRequested additionally records the names the client asked for and
-// the combo that served it. A combo request asks for the combo and is served by
-// a member, so both names describe one in-flight request: they share the same
-// counter and key, and they ride along for as long as that counter is above
-// zero.
 func (t *Tracker) TrackPendingRequested(requested, combo, model, provider, connectionID string, started bool, isError bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -242,20 +239,12 @@ func (t *Tracker) TrackPendingRequested(requested, combo, model, provider, conne
 	t.scheduleBroadcastLocked(nil)
 }
 
-// SetBreakerStatus registers the hook that fills StreamPayload.Breakers on
-// every broadcast. It is called once at boot by the wiring layer that owns the
-// resilience controller.
-//
-// The hook runs while the tracker's read lock is held, so it must not call
-// back into the tracker. Reading the breaker registry takes its own lock and
-// releases it, which satisfies that.
 func (t *Tracker) SetBreakerStatus(fn func() []BreakerSnapshot) {
 	t.mu.Lock()
 	t.breakerStatus = fn
 	t.mu.Unlock()
 }
 
-// PushRecent adds a completed request to the ring buffer and notifies subscribers.
 func (t *Tracker) PushRecent(req RecentRequest, repo *db.Repo) {
 	t.ensureRingInitialized(repo)
 
@@ -276,7 +265,6 @@ func (t *Tracker) PushRecent(req RecentRequest, repo *db.Repo) {
 	t.scheduleBroadcastLocked(repo)
 }
 
-// GetRecent returns a copy of the in-memory recent requests ring buffer.
 func (t *Tracker) GetRecent() []RecentRequest {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -285,7 +273,6 @@ func (t *Tracker) GetRecent() []RecentRequest {
 	return res
 }
 
-// ensureRingInitialized seeds the in-memory ring from DB history once under a write lock.
 func (t *Tracker) ensureRingInitialized(repo *db.Repo) {
 	if repo == nil {
 		return
@@ -320,7 +307,6 @@ func (t *Tracker) ensureRingInitialized(repo *db.Repo) {
 	}
 }
 
-// GetActiveState computes the current active state for SSE streaming.
 func (t *Tracker) GetActiveState(repo *db.Repo) StreamPayload {
 	t.ensureRingInitialized(repo)
 	// The connections read runs BEFORE the lock: under RLock it stalled every
@@ -333,12 +319,8 @@ func (t *Tracker) GetActiveState(repo *db.Repo) StreamPayload {
 	return t.buildPayloadLocked(connMap)
 }
 
-// connNamesTTL bounds how often the connection-name map is re-read; webhook's
-// settings cache uses the same 30s window.
 var connNamesTTL = 30 * time.Second
 
-// connNamesRead is swappable so tests can inject a slow or fake source without
-// a real database handle (the webhook.SetSource seam).
 var connNamesRead = func(repo *db.Repo) map[string]string {
 	names := make(map[string]string)
 	if conns, err := repo.GetProviderConnections("", true); err == nil {
@@ -355,11 +337,6 @@ var connNamesRead = func(repo *db.Repo) map[string]string {
 	return names
 }
 
-// connNames returns the connection-ID → display-name map, re-reading through
-// the repo at most once per connNamesTTL. Callers must invoke it BEFORE taking
-// t.mu: the read used to run under RLock on every debounce tick (issue #2853).
-// A failed read is remembered as an empty map for the window, matching
-// webhook's settings cache; a nil repo is served from whatever is cached.
 func (t *Tracker) connNames(repo *db.Repo) map[string]string {
 	t.connNamesMu.Lock()
 	defer t.connNamesMu.Unlock()
@@ -374,9 +351,6 @@ func (t *Tracker) connNames(repo *db.Repo) map[string]string {
 	return t.connNamesCached
 }
 
-// InvalidateConnNames drops the cached connection-name map so the next payload
-// build re-reads it. Called when a dashboard save changes connection names or
-// active flags.
 func (t *Tracker) InvalidateConnNames() {
 	t.connNamesMu.Lock()
 	t.connNamesCached = nil
@@ -435,7 +409,17 @@ func (t *Tracker) buildPayloadLocked(connMap map[string]string) StreamPayload {
 	recent := make([]RecentRequest, 0, len(t.recentRing))
 	seen := make(map[string]bool)
 	for _, r := range t.recentRing {
-		if r.PromptTokens == 0 && r.CompletionTokens == 0 {
+		image := imageEndpointRe.MatchString(r.Endpoint)
+		if !image && r.PromptTokens == 0 && r.CompletionTokens == 0 {
+			continue
+		}
+		if image {
+			// No minute-bucket dedup for image endpoints either: two image
+			// calls in the same minute are two billable requests.
+			recent = append(recent, r)
+			if len(recent) >= 20 {
+				break
+			}
 			continue
 		}
 		min := ""
@@ -486,8 +470,6 @@ func (t *Tracker) buildPayloadLocked(connMap map[string]string) StreamPayload {
 	}
 }
 
-// recentFromHistoryRow maps a persisted usageHistory row onto the stream shape
-// so ring seeding and live pushes render identically.
 func recentFromHistoryRow(rh db.UsageHistoryRow) RecentRequest {
 	promptTok, complTok := translator.ResolveTokensCounts([]byte(rh.Tokens), rh.PromptTokens, rh.CompletionTokens)
 	cached := translator.CachedTokensFromJSON([]byte(rh.Tokens))
@@ -516,7 +498,6 @@ func parseModelKey(key string) (model, provider string) {
 	return key, "unknown"
 }
 
-// Subscribe registers a channel to receive encoded SSE payload events.
 func (t *Tracker) Subscribe() (chan []byte, func()) {
 	ch := make(chan []byte, 16)
 	t.mu.Lock()

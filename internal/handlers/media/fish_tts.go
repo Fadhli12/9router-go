@@ -24,11 +24,8 @@ import (
 // here), so a caller that sends a bare model id must not have that id reused as
 // the voice: only an explicit voice is sent as reference_id.
 
-// fishTTSModel is the default model id the `model` header carries.
 const fishTTSModel = "s2.1-pro-free"
 
-// forwardFishTTS synthesizes speech through the Fish Audio endpoint, rotating
-// accounts exactly like the other native TTS lanes.
 func (h *MediaHandler) forwardFishTTS(w http.ResponseWriter, r *http.Request, body []byte, modelInfo *chat.ModelInfo, input, voice, respFmt string) {
 	var raw map[string]any
 	_ = json.Unmarshal(body, &raw)
@@ -133,7 +130,7 @@ func (h *MediaHandler) tryFishTTSConn(w http.ResponseWriter, r *http.Request, mo
 	providerCfg, _ := h.ChatH.GetProviderConfig("fish-audio", connData)
 	targetURL := fishTTSURL(providerCfg, connData)
 
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, strings.NewReader(string(payloadBytes)))
+	req, err := handlerutil.NewOutboundRequest(r.Context(), http.MethodPost, targetURL, strings.NewReader(string(payloadBytes)))
 	if err != nil {
 		return http.StatusInternalServerError, "failed to create fish-audio tts request", false, false
 	}
@@ -202,9 +199,6 @@ func (h *MediaHandler) tryFishTTSConn(w http.ResponseWriter, r *http.Request, mo
 	return 0, "", false, true
 }
 
-// fishTTSURL is the configured base URL itself — the synthesis endpoint is the
-// root, so no path is appended (the generic funnel's /v1/audio/speech is what
-// produced the double path).
 func fishTTSURL(cfg *providers.ProviderConfig, connData *chat.ConnectionData) string {
 	if connData != nil && strings.TrimSpace(connData.BaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(connData.BaseURL), "/")

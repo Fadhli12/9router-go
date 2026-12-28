@@ -18,9 +18,6 @@ type Target struct {
 	APIKeyID string
 }
 
-// policy is the subset of a stored policy the resolver needs. Keeping the
-// store an interface lets the engine and resolver be tested without a
-// database, and keeps this package independent of the repository layer.
 type policy struct {
 	Config string
 }
@@ -30,17 +27,14 @@ type PolicyStore interface {
 	ListGuardrailPolicies(scope, scopeID string) ([]policy, error)
 }
 
-// policyConfig is the JSON shape stored in guardrail_policies.config.
 type policyConfig struct {
 	Detectors      []string        `json:"detectors"`
 	Action         string          `json:"action"`
 	CustomPatterns []CustomPattern `json:"customPatterns,omitempty"`
 }
 
-// sqlPolicyStore adapts *sql.DB to PolicyStore.
 type sqlPolicyStore struct{ db *sql.DB }
 
-// ListGuardrailPolicies implements PolicyStore.
 func (s sqlPolicyStore) ListGuardrailPolicies(scope, scopeID string) ([]policy, error) {
 	ctx := context.Background()
 	rows, err := s.db.QueryContext(
@@ -72,26 +66,15 @@ func (s sqlPolicyStore) ListGuardrailPolicies(scope, scopeID string) ([]policy, 
 // NewStore returns a PolicyStore backed directly by the database handle.
 func NewStore(db *sql.DB) PolicyStore { return sqlPolicyStore{db: db} }
 
-// scopeKey identifies one row of the scope chain.
 type scopeKey struct {
 	Scope   string
 	ScopeID string
 }
 
-// allPolicies is the optional bulk capability a store may implement. Resolving
-// one target walks the scope chain, and the per-scope store pays one round-trip
-// per link in it — three for a request carrying a provider and a model. The bulk
-// shape reads every enabled policy in one statement and answers the same chain
-// from memory.
-//
-// It is optional so the existing stores and the test fakes keep working: a store
-// that does not implement it is resolved one scope at a time, exactly as before.
 type allPolicies interface {
 	ListAllGuardrailPolicies(ctx context.Context) (map[scopeKey][]policy, error)
 }
 
-// ListAllGuardrailPolicies reads every enabled policy in one statement, grouped
-// by the scope the resolver walks.
 func (s sqlPolicyStore) ListAllGuardrailPolicies(ctx context.Context) (map[scopeKey][]policy, error) {
 	rows, err := s.db.QueryContext(
 		ctx,
@@ -120,9 +103,6 @@ func (s sqlPolicyStore) ListAllGuardrailPolicies(ctx context.Context) (map[scope
 	return out, nil
 }
 
-// scopeChain lists the scopes to consult, least specific first. The last
-// non-empty result wins, which is what "most specific overrides" means in
-// practice: a model policy can narrow a global one.
 func scopeChain(t Target) []struct {
 	Scope   string
 	ScopeID string
@@ -162,23 +142,10 @@ func Resolve(store PolicyStore, t Target) (*Engine, error) {
 	return resolve(store, t)
 }
 
-// resolveMemoKey types the context key that carries this request's policy
-// resolution memo.
 type resolveMemoKey struct{}
 
-// resolveMemo caches resolved engines per target for one request. The outbound
-// tap resolves once per failover attempt, and every resolution ran one query
-// per scope in the chain; the target does not change between attempts of one
-// request, so one memo entry per distinct target collapses those to a single
-// resolution per request. A fresh request gets a fresh context, so a policy
-// the dashboard writes between requests is never served stale.
-//
-// One request can resolve from several goroutines at once: a fusion request
-// fans its panels out and every panel forwards through the same context. The
-// memo is therefore shared mutable state, and the mutex guards the map only.
-// Resolution itself runs outside the lock, so a slow policy query on one panel
-// never serializes the others; two panels racing on the same target may both
-// query and both store an equivalent result, which is harmless.
+// resolveMemo shares results across attempts in one request. Resolve outside
+// the lock so a slow fusion panel does not block other targets.
 type resolveMemo struct {
 	mu sync.Mutex
 	m  map[Target]resolveResult

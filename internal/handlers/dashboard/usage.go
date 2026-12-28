@@ -105,9 +105,6 @@ func acquireQuotaSlot(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// antigravityUsageToken resolves the Google token and project used by the
-// dashboard quota RPCs. agy-acp connections either carry their own token or
-// reference an antigravity source connection; both read the same quota API.
 func (h *DashboardHandler) antigravityUsageToken(ctx context.Context, provider string, data map[string]any) (string, string) {
 	accessToken, _ := data["accessToken"].(string)
 	projectID, _ := data["projectId"].(string)
@@ -321,7 +318,6 @@ func (h *DashboardHandler) HandleGetConnectionUsage(w http.ResponseWriter, r *ht
 	})
 }
 
-// HandleGetUsageProviders handles GET /api/usage/providers
 func (h *DashboardHandler) HandleGetUsageProviders(w http.ResponseWriter, r *http.Request) {
 	conns, err := h.Repo.GetProviderConnections("", false)
 	if err != nil {

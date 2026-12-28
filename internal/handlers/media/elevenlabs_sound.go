@@ -25,9 +25,6 @@ type SoundGenerationRequest struct {
 	Model           string   `json:"model,omitempty"`
 }
 
-// elevenLabsSoundGenerationURL picks the vendor endpoint a request goes to.
-// A connection that named its own host wins; otherwise the provider registry's
-// host is used, with the sound-generation path appended.
 func elevenLabsSoundGenerationURL(connData *chat.ConnectionData) string {
 	if connData != nil && strings.TrimSpace(connData.BaseURL) != "" {
 		return strings.TrimRight(strings.TrimSpace(connData.BaseURL), "/") + "/v1/sound-generation"
@@ -52,8 +49,6 @@ func (e *elevenLabsSoundAttemptErr) write(w http.ResponseWriter) {
 	handlerutil.WriteJSONError(w, e.status, e.jsonMsg)
 }
 
-// HandleAudioSoundGeneration generates a sound effect via the ElevenLabs
-// sound-generation API and streams the raw audio back to the caller.
 func (h *MediaHandler) HandleAudioSoundGeneration(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		_ = r.Body.Close()
@@ -161,7 +156,7 @@ func (h *MediaHandler) tryElevenLabsSoundConn(
 	}
 
 	targetURL := elevenLabsSoundGenerationURL(connData)
-	httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
+	httpReq, err := handlerutil.NewOutboundRequest(r.Context(), http.MethodPost, targetURL, bytes.NewReader(upstreamBody))
 	if err != nil {
 		return &elevenLabsSoundAttemptErr{status: http.StatusInternalServerError, jsonMsg: "failed to create request", retryable: false}
 	}

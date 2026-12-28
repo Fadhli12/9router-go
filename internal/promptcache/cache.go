@@ -1,12 +1,3 @@
-// Package promptcache is a thread-safe, memory-bounded LRU cache for identical
-// prompt responses.
-//
-// Bounded in BYTES, not just in entries. The entry count alone is not a memory
-// bound: with a 512 KiB per-response cap, 1000 entries can hold 512 MB, and a
-// production deployment reached 194 MB of retained response bodies — 92% of the
-// process heap — while serving a 0.5% hit rate. The byte budget is what makes
-// the footprint predictable on the small host this gateway is expected to run
-// on.
 package promptcache
 
 import (
@@ -17,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"errors"
+	"hash"
 	"io"
 	"slices"
 	"sync"
@@ -65,10 +57,6 @@ const DefaultMaxBytes int64 = 16 << 20 // 16 MiB
 // buffers responses reads this limit so the two cannot disagree.
 const DefaultMaxEntryBytes int64 = 512 << 10 // 512 KiB
 
-// sweepInterval bounds how often Set walks the list looking for expired
-// entries. Sweeping on every write would add a 1000-node walk to every request;
-// once a minute keeps an expired entry from lingering indefinitely on an idle
-// server without measuring on the hot path.
 const sweepInterval = time.Minute
 
 // Config configures the prompt cache.
@@ -128,8 +116,6 @@ func NewWithConfig(cfg Config) *Cache {
 	}
 }
 
-// MaxEntryBytes reports the largest response this cache will store. The writer
-// that buffers responses uses it as its own cap.
 func (c *Cache) MaxEntryBytes() int64 {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -279,7 +265,10 @@ func HashRequest(model string, body, steer []byte, namespace string) (string, bo
 	}
 	slices.Sort(names)
 
-	h := sha256.New()
+	st := hashStates.Get().(*hashState)
+	defer hashStates.Put(st)
+	h := st.h
+	h.Reset()
 	writeTag := func(tag string) {
 		h.Write([]byte(tag))
 		h.Write([]byte{0})
@@ -319,10 +308,20 @@ func HashRequest(model string, body, steer []byte, namespace string) (string, bo
 		writeTag(hashNamespaceSection)
 		writeLengthPrefixed([]byte(namespace))
 	}
-	return hex.EncodeToString(h.Sum(nil)), true
+	return hex.EncodeToString(h.Sum(st.sum[:0])), true
 }
 
-// Get retrieves an unexpired entry by its hash key.
+// Pool fixed-size digest state only. Raw member values stay request-local
+// because the canonical key uses all semantic fields, not just messages.
+type hashState struct {
+	h   hash.Hash
+	sum [sha256.Size]byte
+}
+
+var hashStates = sync.Pool{New: func() any {
+	return &hashState{h: sha256.New()}
+}}
+
 func (c *Cache) Get(key string) (*Entry, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -342,11 +341,6 @@ func (c *Cache) Get(key string) (*Entry, bool) {
 	return entry, true
 }
 
-// Set adds or updates an entry in the cache.
-//
-// A body larger than the per-entry cap is rejected rather than stored: one huge
-// response would otherwise evict every useful entry to make room for data that
-// is unlikely to repeat.
 func (c *Cache) Set(key string, model, contentType string, statusCode int, body []byte, isStream bool) {
 	if key == "" || len(body) == 0 {
 		return
@@ -390,8 +384,6 @@ func (c *Cache) Set(key string, model, contentType string, statusCode int, body 
 	c.enforceBudgetLocked()
 }
 
-// enforceBudgetLocked evicts least-recently-used entries until both the entry
-// count and the byte budget fit. Must be called with the lock held.
 func (c *Cache) enforceBudgetLocked() {
 	for c.evict.Len() > c.capacity || c.bytes > c.maxBytes {
 		// Guard against evicting past an empty list: the byte total can only
@@ -404,14 +396,6 @@ func (c *Cache) enforceBudgetLocked() {
 	}
 }
 
-// sweepExpiredLocked drops entries past their TTL by walking the whole list.
-//
-// A tail-first walk that stops at the first live entry strands expired entries
-// that a recent Get moved toward the front: Get refreshes recency but not
-// ExpiresAt, so expiry order and recency order disagree. The full walk keeps
-// the O(n) cost bounded by sweepInterval, so it still never runs per write.
-// Elements are collected first and removed after; list.Remove is safe to call
-// on elements captured during a Front/Next walk.
 func (c *Cache) sweepExpiredLocked(now time.Time) {
 	if now.Sub(c.lastSweep) < sweepInterval {
 		return
@@ -428,7 +412,6 @@ func (c *Cache) sweepExpiredLocked(now time.Time) {
 	}
 }
 
-// Clear flushes all entries from the cache.
 func (c *Cache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -437,16 +420,12 @@ func (c *Cache) Clear() {
 	c.bytes = 0
 }
 
-// Stats returns the current cache metrics.
 func (c *Cache) Stats() (len int, hits, misses uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	return c.evict.Len(), c.hits, c.misses
 }
 
-// StatsDetail returns the metrics the dashboard reports, including the byte
-// footprint. Without the byte count an operator cannot tell a cache holding a
-// few small entries from one holding the process's whole heap.
 func (c *Cache) StatsDetail() (entries int, bytes int64, maxBytes int64, hits, misses uint64) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()

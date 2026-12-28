@@ -12,12 +12,12 @@ import (
 	"strings"
 	"time"
 
+	"9router/proxy/internal/outboundproxy"
 	"9router/proxy/internal/proxy"
 )
 
 const usageHTTPTimeout = 15 * time.Second
 
-// usageResult is a normalized provider usage response.
 type usageResult struct {
 	plan    string
 	quotas  map[string]any
@@ -61,9 +61,6 @@ func (r usageResult) toResponse() map[string]any {
 	return out
 }
 
-// fetchProviderUsage dispatches a live quota fetch for providers with a
-// ported usage handler. Returns ok=false for unhandled providers (caller
-// falls back to locks/antigravity paths).
 func fetchProviderUsage(ctx context.Context, provider string, data map[string]any) (usageResult, bool) {
 	accessToken, apiKey, psd := usageCreds(data)
 	switch provider {
@@ -72,8 +69,20 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 		return fetchCloudflareAiUsage(ctx, apiKey, psd), true
 	case "deepseek":
 		return fetchDeepseekUsage(ctx, apiKey), true
+	case "kado":
+		// Kado publishes no usage/quota API for third-party clients: limits
+		// are enforced per safety_identifier with 429 + Retry-After, and the
+		// remaining allowance is only visible on kado.so/dashboard/usage.
+		return usageResult{
+			message: "Kado publishes no quota API. Limits are per user (60 req/min, 1000 req/day); check usage at https://kado.so/dashboard/usage.",
+			bare:    true,
+		}, true
 	case "deeprelay":
 		return fetchDeepRelayUsage(ctx, apiKey), true
+	case "openrouter":
+		// The key/credits endpoints are fixed; baseUrl only exists so tests
+		// (and air-gapped relays) can point at a stub.
+		return fetchOpenRouterUsage(ctx, apiKey, connectionBaseURL(data)), true
 	case "groq":
 		return fetchGroqUsage(ctx, apiKey), true
 	case "commandcode", "commandcode-go", "commandcode-goat", "cmc-go", "cmc-goat":
@@ -149,8 +158,6 @@ func fetchProviderUsage(ctx context.Context, provider string, data map[string]an
 	}
 }
 
-// usageCreds pulls the credential triple every usage fetcher starts from: the
-// access token, the API key, and the provider-specific data map.
 func usageCreds(data map[string]any) (accessToken, apiKey string, psd map[string]any) {
 	if data == nil {
 		return "", "", nil
@@ -172,10 +179,6 @@ func psdStr(psd map[string]any, keys ...string) string {
 	return ""
 }
 
-// connectionBaseURL reports the endpoint a connection actually dials. The chat
-// path reads it from ConnectionData.BaseURL, which is hydrated from either the
-// top-level baseUrl or providerSpecificData.baseUrl depending on how the
-// connection was written.
 func connectionBaseURL(data map[string]any) string {
 	if data == nil {
 		return ""
@@ -205,30 +208,14 @@ func usagePost(ctx context.Context, rawURL string, payload map[string]any, heade
 	return status, usageJSON(out), nil
 }
 
-// usageHTTPClient is the shared sender for every dashboard usage fetch.
-//
-// It wraps the environment transport in proxy.FallbackTransport for the same
-// reason the chat path does (internal/proxy/fallback_transport.go): a sandbox
-// or corporate HTTP(S)_PROXY refuses the CONNECT tunnel to several provider
-// hosts with 403 Forbidden, and Go renders that refusal as a transport error
-// (`Get "https://…": Forbidden`) rather than a status code. Bare
-// http.DefaultClient has no direct-connection fallback, so those fetchers failed
-// on hosts that chat traffic reaches fine. Sharing one client fixes them all at
-// the sender instead of one provider at a time.
-var usageHTTPClient = &http.Client{Transport: proxy.NewFallbackTransport(http.DefaultTransport)}
+var usageHTTPClient = &http.Client{Transport: outboundproxy.Wrap(proxy.NewFallbackTransport(http.DefaultTransport))}
 
-// usageUserAgent is sent when a fetcher does not set its own, so a request does
-// not announce Go's default "Go-http-client/1.1" to WAF-fronted hosts. Fetchers
-// that already set one (grok-cli, antigravity) keep theirs.
 const usageUserAgent = "9router-go"
 
 func usageDo(ctx context.Context, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
 	return usageDoWithClient(ctx, usageHTTPClient, method, rawURL, headers, body)
 }
 
-// usageDoWithClient is usageDo over a caller-scoped client, so a connection
-// bound to a proxy pool is read through that pool instead of the shared
-// direct client.
 func usageDoWithClient(ctx context.Context, client *http.Client, method, rawURL string, headers map[string]string, body []byte) (int, http.Header, []byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, usageHTTPTimeout)
 	defer cancel()

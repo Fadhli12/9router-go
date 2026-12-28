@@ -31,10 +31,6 @@ func ForwardGemini(ctx context.Context, client *http.Client, cfg *providers.Prov
 	return sendGeminiNative(ctx, client, cfg, apiKey, body, sendBody, isStream, projectID, modelName, apiKeyID)
 }
 
-// geminiNativeRequestBody translates an OpenAI-format body into the
-// Gemini-native body the lane sends — the plain request, the Cloud Code
-// envelope or the Antigravity envelope — and reports whether the request still
-// streams after the lane's own rewrite (an image request never does).
 func geminiNativeRequestBody(ctx context.Context, cfg *providers.ProviderConfig, apiKey string, body []byte, isStream bool, projectID, modelName, apiKeyID string) ([]byte, bool, error) {
 	if projectID != "" {
 		// Body-inspecting tier resolution (upstream getModelUpstreamId): an
@@ -207,7 +203,7 @@ func sendGeminiNative(
 		}
 	}
 
-	req, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewReader(sendBody))
+	req, err := handlerutil.NewOutboundRequest(ctx, "POST", requestURL, bytes.NewReader(sendBody))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
@@ -253,7 +249,7 @@ func sendGeminiNative(
 						rewrapped, werr := translator.WrapForAntigravity(rewritten, projectID, modelName, sessID)
 						if werr == nil {
 							log.Warn("gemini", "retrying with systemInstruction moved to contents[0]", "model", modelName)
-							reqRetry, rerr := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewReader(rewrapped))
+							reqRetry, rerr := handlerutil.NewOutboundRequest(ctx, "POST", requestURL, bytes.NewReader(rewrapped))
 							if rerr == nil {
 								for k, v := range headers {
 									reqRetry.Header.Set(k, v)
@@ -327,7 +323,7 @@ func sendGeminiNative(
 			replaced := translator.ReplaceThoughtSignatures(sendBody, translator.DefaultThinkingSignature)
 			if !bytes.Equal(replaced, sendBody) {
 				log.Warn("gemini", "retrying with default thoughtSignature", "model", modelName)
-				req2, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewReader(replaced))
+				req2, err := handlerutil.NewOutboundRequest(ctx, "POST", requestURL, bytes.NewReader(replaced))
 				if err == nil {
 					for k, v := range headers {
 						req2.Header.Set(k, v)
@@ -348,7 +344,7 @@ func sendGeminiNative(
 							stripped := translator.StripThoughtSignatures(replaced)
 							if !bytes.Equal(stripped, replaced) {
 								log.Warn("gemini", "retrying without thoughtSignature", "model", modelName)
-								req3, err := http.NewRequestWithContext(ctx, "POST", requestURL, bytes.NewReader(stripped))
+								req3, err := handlerutil.NewOutboundRequest(ctx, "POST", requestURL, bytes.NewReader(stripped))
 								if err == nil {
 									for k, v := range headers {
 										req3.Header.Set(k, v)
@@ -394,10 +390,6 @@ func ForwardGeminiContinuation(ctx context.Context, client *http.Client, cfg *pr
 	return sendGeminiNative(ctx, client, cfg, apiKey, body, injectGeminiContinuationToken(sendBody, continuationToken), isStream, projectID, modelName, apiKeyID)
 }
 
-// injectGeminiContinuationToken adds continuationToken to a Gemini-native body:
-// inside request for the Cloud Code / Antigravity envelopes, at the top level
-// for a plain Gemini body. Every other member keeps its original bytes — a
-// thought signature must never be re-encoded.
 func injectGeminiContinuationToken(geminiBody []byte, token string) []byte {
 	if token == "" {
 		return geminiBody

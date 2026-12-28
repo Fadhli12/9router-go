@@ -112,8 +112,6 @@ func fetchCodeBuddyIntlUsage(ctx context.Context, accessToken, apiKey string) us
 	return usageResult{plan: plan, quotas: quotas}
 }
 
-// ---------- kiro: codewhisperer getUsageLimits (3 attempts) ----------
-
 const (
 	kiroCwHost            = "https://codewhisperer.us-east-1.amazonaws.com"
 	kiroQHost             = "https://q.us-east-1.amazonaws.com"

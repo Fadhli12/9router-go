@@ -10,9 +10,6 @@ import (
 	"time"
 )
 
-// The unit tests pin the pure primitives; the executor tests
-// (internal/proxy/executor/stream_recovery_test.go) drive the wire contract.
-
 func TestHoldbackBufferCommitsOnClock(t *testing.T) {
 	now := time.Unix(0, 0)
 	h := NewHoldbackBuffer(func() time.Time { return now })

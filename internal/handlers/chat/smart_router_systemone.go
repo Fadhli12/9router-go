@@ -14,8 +14,6 @@ import (
 	"9router/proxy/internal/providers"
 )
 
-// querySystemOneRouter performs the evaluation call against the router
-// model's provider, using the same URL rules as the /v1/systemone lane.
 func (h *ChatHandler) querySystemOneRouter(ctx context.Context, targetModel, state string, criteria map[string]any) (*smartChoice, error) {
 	modelInfo, err := h.resolveModel(ctx, targetModel)
 	if err != nil || modelInfo == nil {
@@ -68,7 +66,7 @@ func (h *ChatHandler) querySystemOneRouter(ctx context.Context, targetModel, sta
 	ctx, cancel := context.WithTimeout(ctx, smartRouterTimeout)
 	defer cancel()
 	targetURL := systemoneTargetURL(providerCfg, connData.BaseURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
+	req, err := handlerutil.NewOutboundRequest(ctx, http.MethodPost, targetURL, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
@@ -100,9 +98,6 @@ func (h *ChatHandler) querySystemOneRouter(ctx context.Context, targetModel, sta
 	return parseSmartRouteAnswer(raw), nil
 }
 
-// systemoneTargetURL mirrors the URL rules of the /v1/systemone media lane: a
-// connection override or provider SystemoneURL wins, else the chat base URL's
-// /chat/completions is swapped for /systemone.
 func systemoneTargetURL(cfg *providers.ProviderConfig, connOverride string) string {
 	override := strings.TrimSpace(connOverride)
 	switch {

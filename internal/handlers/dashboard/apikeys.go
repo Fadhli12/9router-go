@@ -177,8 +177,6 @@ func apiKeySecretFor(k *models.APIKey, privileged bool) string {
 	return k.Key
 }
 
-// apiKeyDisplay returns the masked value for a key, falling back to masking
-// the plaintext on the fly for a row that never recorded one.
 func apiKeyDisplay(k *models.APIKey) string {
 	if k.KeyDisplay != nil && *k.KeyDisplay != "" {
 		return *k.KeyDisplay
@@ -186,17 +184,6 @@ func apiKeyDisplay(k *models.APIKey) string {
 	return maskClientKey(k.Key)
 }
 
-// maskClientKey shows the first/last few chars of a client key (dashboard
-// display only).
-//
-// The mask keeps the key's exact length. Collapsing the middle to a single
-// ellipsis told the reader two things it had no business knowing: that the key
-// was longer than twelve characters, and roughly how much longer. A mask whose
-// length tracks the thing it hides is not a mask — it is a length oracle.
-//
-// Keeping the count also means a revealed key and its mask occupy the same
-// width, so the row does not reflow when the operator presses reveal and the
-// buttons beside the value stay where they were.
 func maskClientKey(key string) string {
 	n := handlerutil.RuneCount(key)
 	if n <= 12 {
@@ -209,8 +196,6 @@ func maskClientKey(key string) string {
 		handlerutil.RuneSuffix(key, suffix)
 }
 
-// apiKeyIDs collects the non-empty ids of a key listing, for the single
-// batched allowlist read behind the list's `access` field.
 func apiKeyIDs(keys []*models.APIKey) []string {
 	ids := make([]string, 0, len(keys))
 	for _, k := range keys {
@@ -221,8 +206,6 @@ func apiKeyIDs(keys []*models.APIKey) []string {
 	return ids
 }
 
-// intOrZero unwraps an optional int column, treating NULL and 0 alike: both
-// mean "no limit configured".
 func intOrZero(v *int) int {
 	if v == nil {
 		return 0
@@ -230,7 +213,6 @@ func intOrZero(v *int) int {
 	return *v
 }
 
-// stringOrEmpty unwraps an optional text column, normalizing NULL to "".
 func stringOrEmpty(v *string) string {
 	if v == nil {
 		return ""
@@ -238,12 +220,6 @@ func stringOrEmpty(v *string) string {
 	return *v
 }
 
-// apiKeyQuotaResetAt was the reset stamp reader. The mark is a usageHistory row
-// id now (#365), and the list does not carry it: the dashboard's progress bar
-// needs the spend, and the reset action reads the mark from its own response.
-
-// HandleCreateApiKey handles POST /api/keys.
-// Creates new apiKey (generates uuid if empty, or key if empty sk-...).
 func (h *DashboardHandler) HandleCreateApiKey(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
@@ -344,11 +320,6 @@ func (h *DashboardHandler) HandleCreateApiKey(w http.ResponseWriter, r *http.Req
 	})
 }
 
-// HandleRotateApiKey handles POST /api/keys/{id}/rotate.
-//
-// Rotation mints a replacement secret in place: the row keeps its id, policy,
-// usage history and allowlist, so a leaked key can be replaced without
-// deleting the record.
 func (h *DashboardHandler) HandleRotateApiKey(w http.ResponseWriter, r *http.Request) {
 	id := getURLParam(r, "id")
 	if id == "" {
@@ -382,13 +353,6 @@ func (h *DashboardHandler) HandleRotateApiKey(w http.ResponseWriter, r *http.Req
 	})
 }
 
-// HandleResetApiKeyQuota handles POST /api/keys/{id}/reset-quota (#365).
-//
-// It gives an exhausted key a fresh token budget without deleting the usage
-// history behind it: the spend a quota is measured against is summed from the
-// reset stamp forward, so analytics keep every row while the limiter starts the
-// key at zero on its next request. The response carries the spend the key now
-// has, which is what the dashboard renders as an empty progress bar.
 func (h *DashboardHandler) HandleResetApiKeyQuota(w http.ResponseWriter, r *http.Request) {
 	id := getURLParam(r, "id")
 	if id == "" {
@@ -433,8 +397,6 @@ func (h *DashboardHandler) HandleResetApiKeyQuota(w http.ResponseWriter, r *http
 	})
 }
 
-// HandleDeleteApiKey handles DELETE /api/keys/{id}.
-// Deletes client apiKey by ID.
 func (h *DashboardHandler) HandleDeleteApiKey(w http.ResponseWriter, r *http.Request) {
 	id := getURLParam(r, "id")
 	if id == "" {
@@ -454,8 +416,6 @@ func (h *DashboardHandler) HandleDeleteApiKey(w http.ResponseWriter, r *http.Req
 	handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": id})
 }
 
-// HandleToggleApiKey handles PUT /api/keys/{id}/toggle.
-// Toggles isActive flag of client apiKey or sets it to specified boolean if provided.
 func (h *DashboardHandler) HandleToggleApiKey(w http.ResponseWriter, r *http.Request) {
 	id := getURLParam(r, "id")
 	if id == "" {

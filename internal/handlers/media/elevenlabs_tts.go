@@ -178,7 +178,7 @@ func (h *MediaHandler) tryElevenLabsTTSConn(
 
 	out := elevenLabsOutputFormat(respFmt)
 	ttsURL := elevenLabsTTSURL(connData, providerCfg) + "/" + url.PathEscape(voiceID) + "?output_format=" + url.QueryEscape(out.param)
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, ttsURL, bytes.NewReader(payloadBytes))
+	req, err := handlerutil.NewOutboundRequest(r.Context(), http.MethodPost, ttsURL, bytes.NewReader(payloadBytes))
 	if err != nil {
 		return &mediaForwardAttemptErr{status: http.StatusInternalServerError, jsonMsg: "create elevenlabs tts request: " + err.Error(), retryable: false}
 	}

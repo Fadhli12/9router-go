@@ -18,10 +18,6 @@ const (
 	maxRetryJitterMs = 400
 )
 
-// retryAfterEligibleStatuses are the rate-limit-class statuses a synthesized
-// retry-after may decorate. A config-class terminal (422, 400, 401, 403, 404,
-// ...) must never receive a reset window that came from a different member's
-// response body.
 var retryAfterEligibleStatuses = map[int]bool{
 	http.StatusTooManyRequests:    true, // 429
 	http.StatusServiceUnavailable: true, // 503
@@ -34,8 +30,6 @@ func isRetryAfterEligibleStatus(status int) bool {
 	return retryAfterEligibleStatuses[status]
 }
 
-// addRetryJitter adds a random jitter between minRetryJitterMs and maxRetryJitterMs
-// to a positive duration to prevent thundering-herd collisions on retry.
 func addRetryJitter(d time.Duration) time.Duration {
 	if d <= 0 {
 		return 0
@@ -66,16 +60,8 @@ const brief429RetryTolerance = 2 * time.Second
 // on a 429 names a quota window that waiting out here cannot shorten.
 const comboRetryWaitCap = 8 * time.Second
 
-// deepSeekWebMaxMuteCooldown is the ceiling for a DeepSeek web mute the site
-// announced. Its mute envelope names a real release time, and the generic 2h
-// cap would re-pick the muted account long before the mute ends — which is how
-// a brief mute becomes a longer one.
 const deepSeekWebMaxMuteCooldown = 7 * 24 * time.Hour
 
-// maxCooldownFor returns the ceiling for an announced wait on one provider.
-// Every provider shares maxResetCooldown; deepseek-web is the exception because
-// its enforcement payload carries the actual release time and clamping it
-// defeats the purpose of reporting it.
 func maxCooldownFor(provider string) time.Duration {
 	if provider == "deepseek-web" {
 		return deepSeekWebMaxMuteCooldown
@@ -83,14 +69,6 @@ func maxCooldownFor(provider string) time.Duration {
 	return maxResetCooldown
 }
 
-// comboPassRetryWait returns how long to hold a fully-failed combo pass before
-// repeating it, or 0 when the pass must not be repeated.
-//
-// earliest is the smallest Retry-After any candidate asked for; rateLimited
-// reports whether a 429 was among the failures. When it was, only a wait
-// inside brief429RetryTolerance earns another pass — a longer one means every
-// candidate in the pool is out of quota, and retrying is what kept the same
-// limited accounts absorbing the client's retries.
 func comboPassRetryWait(earliest time.Duration, rateLimited bool) time.Duration {
 	limit := comboRetryWaitCap
 	if rateLimited {
@@ -126,18 +104,8 @@ const minRateLimitCooldownSec = 30
 // healthy usage read.
 const billingHoldoutCooldown = 24 * time.Hour
 
-// billingHoldoutMaxCooldown caps a 402 reset hint. A billing cycle is monthly
-// at most (pro.33's longest named 402 lock is "until the next UTC month"), so
-// a hint past 31 days is malformed rather than a window to honour.
 const billingHoldoutMaxCooldown = 31 * 24 * time.Hour
 
-// balanceDeadPhrases is the unambiguous balance language that holds an
-// account out on the billing window even when the status carries no 402 of
-// its own: a provider may answer a spent balance with 403 or with a 429, and
-// waiting does not restore either. "quota exceeded" is deliberately absent: it
-// also names a rate window, and a window that clears must not hold the key
-// out for a day (9router-pro v0.5.109-pro.19, opt80 — DEAD_KEY_COOLDOWN_MS,
-// the same distinction the Pro rule table draws).
 var balanceDeadPhrases = []string{
 	"insufficient credit",
 	"insufficient balance",
@@ -251,12 +219,8 @@ func (p *passRetry) note(ue *upstreamError) {
 	}
 }
 
-// reset starts a fresh pass: the previous one's exclusions and waits do not
-// carry over.
 func (p *passRetry) reset() { *p = passRetry{} }
 
-// wait returns how long to hold before repeating the pass (with bounded random jitter),
-// or 0 when the pass must not be repeated.
 func (p *passRetry) wait() time.Duration {
 	w := comboPassRetryWait(p.earliest, p.rateLimited)
 	if w <= 0 {
@@ -376,9 +340,6 @@ func retryAfterWait(ue *upstreamError) (time.Duration, bool) {
 	return longest, found
 }
 
-// retryInfoDetail is one google.rpc error detail carrying a retry wait in either
-// the camelCase or the ProtoJSON snake_case spelling, on the detail itself or in
-// its metadata map.
 type retryInfoDetail struct {
 	Type            string `json:"@type"`
 	RetryDelay      string `json:"retryDelay"`
@@ -389,8 +350,6 @@ type retryInfoDetail struct {
 	} `json:"metadata"`
 }
 
-// retryDelayTier is the spelling precedence a wait is read in: the existing
-// camelCase carrier first, the ProtoJSON snake_case carrier as fallback.
 type retryDelayTier int
 
 const (
@@ -398,8 +357,6 @@ const (
 	snakeTier
 )
 
-// fields returns the candidate wait strings for one spelling tier, detail first
-// then metadata.
 func (d retryInfoDetail) fields(t retryDelayTier) []string {
 	if t == camelTier {
 		return []string{d.RetryDelay, d.MetadataMap.RetryDelay}
@@ -437,9 +394,6 @@ func retryInfoDelay(body []byte) (time.Duration, bool) {
 	return 0, false
 }
 
-// parseRetryAfterHeader reads an RFC 9110 Retry-After value: delta-seconds or
-// an HTTP-date. Anything else — an empty header, a bare word, a date already in
-// the past — carries no usable wait.
 func parseRetryAfterHeader(v string) (time.Duration, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
