@@ -17,7 +17,7 @@ import (
 // CurrentVersion is the active 9router-go application version.
 // Can be overridden at build time via -ldflags "-X 9router/proxy/internal/updater.CurrentVersion=1.8.8"
 // Default fallback is read from version.json at init if not overridden.
-var CurrentVersion = "1.9.21"
+var CurrentVersion = "1.9.22"
 
 // DefaultUpdateURL is the primary remote version manifest URL.
 var DefaultUpdateURL = "https://raw.githubusercontent.com/luqman-v1/9router-go/main/version.json"
@@ -143,17 +143,22 @@ var githubReleasesAPI = lo.CoalesceOrEmpty(os.Getenv("UPSTREAM_API_BASE"), "http
 // actually produce an installable update. Since #72 made the digest mandatory,
 // a manifest that carries no sha256 is a dead end: PerformSelfUpdate refuses
 // every install that reaches it, and the fallback that CAN fill the digest from
-// the release's SHA256SUMS.txt would never run. version.json ships exactly
-// three keys — downloadUrl, latestVersion, releaseNotes — so taking it on trust
-// made the checksum path unreachable in production and broke `9router-go
-// update` outright. A manifest without a digest therefore falls through to
-// the GitHub Releases API, and its version metadata is used only if that fails too.
+// the release's SHA256SUMS.txt would never run. version.json ships only
+// latestVersion and releaseNotes — no downloadUrl, since a single URL cannot
+// name a per-platform asset and pre-1.9.22 clients install it verbatim — so
+// taking it on trust made the checksum path unreachable in production and
+// broke `9router-go update` outright. A manifest without a digest therefore
+// falls through to the GitHub Releases API, and its version metadata is used
+// only if that fails too.
 //
 // The version a manifest advertises is a pin, not a hint (opt85): when the
 // feed answers a DIFFERENT version, the manual update still installs the
 // manifest's. The feed fills only what the pin lacks — the digest, and only
 // for that same version, since another version's digest verifies a different
-// binary.
+// binary. The same-version fill also takes the feed's asset URL, because the
+// digest is verified against the bytes at that URL and a manifest's own URL
+// may name the release page, whose HTML hashes to nothing like the asset
+// (#3153).
 func CheckUpdate(ctx context.Context) (*UpdateInfo, error) {
 	updateURL := lo.CoalesceOrEmpty(os.Getenv("UPDATE_URL"), DefaultUpdateURL)
 	repo := lo.CoalesceOrEmpty(os.Getenv("UPDATE_REPO"), DefaultGitHubRepo)
@@ -209,9 +214,11 @@ func CheckUpdate(ctx context.Context) (*UpdateInfo, error) {
 		if info != nil && info.HasUpdate {
 			if ghInfo.LatestVersion == info.LatestVersion {
 				info.SHA256 = ghInfo.SHA256
-				if info.DownloadURL == "" {
-					info.DownloadURL = ghInfo.DownloadURL
-				}
+				// The digest verifies the bytes at DownloadURL, so the fill
+				// takes the feed's platform asset URL too: version.json
+				// names the release page (`…/releases/latest`), whose HTML
+				// can never hash to the asset digest (#3153).
+				info.DownloadURL = ghInfo.DownloadURL
 			}
 			log.Debug("updater", "manifest pin wins over release feed", "pinned", info.LatestVersion, "feed", ghInfo.LatestVersion)
 			cacheUpdateInfo(info)
