@@ -53,6 +53,9 @@ func (r *Repo) WithConnectionImport(ctx context.Context, fn func(*ConnectionImpo
 	}
 	_, err = conn.ExecContext(ctx, "COMMIT")
 	committed = err == nil
+	if committed {
+		r.InvalidateModelsCatalog()
+	}
 	return err
 }
 

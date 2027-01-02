@@ -334,14 +334,14 @@ func (h *ChatHandler) handleAccountFallback(
 		acpOptional := isACPProvider(provider) && connData != nil
 		if apiKey == "" && !customJSONKeyOptional(connData) && !acpOptional {
 			providerCfg, pErr := h.getProviderConfigCtx(ctx, provider, connData)
-			if pErr == nil && providerCfg.DefaultAPIKey != "" {
-				apiKey = providerCfg.DefaultAPIKey
-			} else {
+			if pErr != nil || providerCfg.DefaultAPIKey == "" {
 				if lastErr == nil {
 					lastErr = fmt.Errorf("connection %s has no API key", connObj.ID)
 				}
 				continue
 			}
+			// A provider default satisfies the filter here; the forward step
+			// applies it to the wire itself (fallback_forward.go).
 		}
 		// connObj, not the loop candidate: a candidate in cooldown can resolve
 		// to a different account (force fallback), and the usage row, the logs

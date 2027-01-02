@@ -88,6 +88,16 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	hasAPIKey := newAPIKey != ""
 	a, hasIsActive := rawBody["isActive"].(bool)
 
+	existing, err := h.Repo.GetProviderConnectionByID(id)
+	if err != nil {
+		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
+		return
+	}
+
 	// Enabling into a drift halt is refused: the toggle would look like the
 	// release the halt needs, but a drift halt is only released by patching
 	// the pinned identity — the accounts it would spend are exactly what the
@@ -164,7 +174,7 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 
 	// Fast path: if only updating active status
 	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds && !hasIgnoreRateLimit && !hasExpiryFields {
-		// RowsAffected handles missing IDs without fetching and opening the credential.
+		// RowsAffected handles a concurrent delete after the halt check.
 		if err := h.Repo.SetConnectionStatus(id, a); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
@@ -180,16 +190,6 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 		}
 		releaseProviderHaltOnEnable(existing, a)
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": id, "isActive": a})
-		return
-	}
-
-	existing, err := h.Repo.GetProviderConnectionByID(id)
-	if err != nil {
-		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing == nil {
-		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
 		return
 	}
 

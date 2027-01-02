@@ -418,6 +418,12 @@ func (h *ChatHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Reque
 			h.handleSingleModel(ctx, w, body, h.singleModelFromCombo(ctx, modelInfo, augmented), reqBody.Stream, false)
 			return
 		}
+		// The holder's only takers are the single-model rewrite and the
+		// outbound filter keyed on the untouched bytes; the combo branch may
+		// strip media (new bytes) and its seats rewrite per entry, so the
+		// decode could never be taken again — drop it instead of carrying an
+		// MB-class map through panel waits and the stream.
+		ctx = clearChatBodyDecode(ctx)
 		if modelInfo.Strategy == "fusion" {
 			// Upstream hands the fusion panel the combo's own models, never the
 			// augmented list: a capacity-adapter model is a serial fallback, and
@@ -494,7 +500,9 @@ func (h *ChatHandler) handleSingleModel(ctx context.Context, w http.ResponseWrit
 	requestedModel, _ := upstreamBody["model"].(string)
 	upstreamBody["model"] = h.wireModelForNode(modelInfo.Provider, modelInfo.Model)
 	repairToolCallIDsInMap(upstreamBody)
-	ctx = h.applyJailbreak(ctx, upstreamBody, requestedModel, jailbreakLegIDs(modelInfo.Provider, modelInfo.Model)...)
+	if !jailbreakApplied(ctx) {
+		ctx = h.applyJailbreak(ctx, upstreamBody, requestedModel, jailbreakLegIDs(modelInfo.Provider, modelInfo.Model)...)
+	}
 	upstreamJSON, err := json.Marshal(upstreamBody)
 	if err != nil {
 		handlerutil.WriteJSONError(w, http.StatusInternalServerError, "failed to marshal upstream request")
