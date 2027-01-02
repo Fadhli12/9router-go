@@ -1,7 +1,9 @@
 package dashboard
 
 import (
+	"database/sql"
 	json "encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -35,16 +37,6 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 	var rawBody map[string]any
 	if err := json.Unmarshal(body, &rawBody); err != nil {
 		handlerutil.WriteJSONError(w, http.StatusBadRequest, "invalid JSON")
-		return
-	}
-
-	existing, err := h.Repo.GetProviderConnectionByID(id)
-	if err != nil {
-		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if existing == nil {
-		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
 		return
 	}
 
@@ -172,7 +164,12 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 
 	// Fast path: if only updating active status
 	if hasIsActive && !hasName && !hasPriority && !hasData && !hasPSD && !hasAssignedModel && !hasProxyPool && !hasAPIKey && !hasAllowPrivate && !hasMediaEnabled && !hasIsMediaActive && !hasDisabledKinds && !hasIgnoreRateLimit && !hasExpiryFields {
+		// RowsAffected handles missing IDs without fetching and opening the credential.
 		if err := h.Repo.SetConnectionStatus(id, a); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
+				return
+			}
 			handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -183,6 +180,16 @@ func (h *DashboardHandler) HandleUpdateConnection(w http.ResponseWriter, r *http
 		}
 		releaseProviderHaltOnEnable(existing, a)
 		handlerutil.WriteJSON(w, http.StatusOK, map[string]any{"status": "ok", "id": id, "isActive": a})
+		return
+	}
+
+	existing, err := h.Repo.GetProviderConnectionByID(id)
+	if err != nil {
+		handlerutil.WriteJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if existing == nil {
+		handlerutil.WriteJSONError(w, http.StatusNotFound, "connection not found")
 		return
 	}
 

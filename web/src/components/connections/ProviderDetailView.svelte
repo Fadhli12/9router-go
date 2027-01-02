@@ -38,6 +38,8 @@
     providerNodes: ProviderNode[]
     onBack: () => void
     onRefresh: () => void
+    onToggleConnection: (id: string) => Promise<void>
+    onSetConnectionsActive: (ids: string[], active: boolean) => Promise<number>
     /** Called with the new id after a URL-suffix rename moves this node. */
     onSelectProvider?: (id: string) => void
   }
@@ -48,6 +50,8 @@
     providerNodes = [],
     onBack,
     onRefresh,
+    onToggleConnection,
+    onSetConnectionsActive,
     onSelectProvider
   }: Props = $props()
 
@@ -139,15 +143,11 @@
 
 
   async function handleToggleProvider(targetActive: boolean) {
-    const results = await Promise.allSettled(
-      providerConnections.map((c) => api.updateConnection(c.id, { isActive: targetActive ? 1 : 0 }))
-    )
-    if (targetActive) {
-      const refused = results.find((r) => r.status === 'rejected')
-      if (refused) {
-        const err = (refused as PromiseRejectedResult).reason
-        alert(err instanceof Error ? err.message : String(err))
-      }
+    try {
+      const failed = await onSetConnectionsActive(providerConnections.map((c) => c.id), targetActive)
+      if (failed) alert(`${failed} connection(s) could not be updated.`)
+    } catch (err) {
+      alert(`Toggle provider failed: ${err instanceof Error ? err.message : String(err)}`)
     }
     onRefresh()
   }
@@ -533,6 +533,7 @@
   {:else}
   <ProviderConnectionsCard
     {providerId}
+    {onToggleConnection}
     {providerConnections}
     {proxyPools}
     {activeProxyPools}

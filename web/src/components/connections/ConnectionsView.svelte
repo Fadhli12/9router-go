@@ -9,6 +9,8 @@
     connections?: ProviderConnection[]
     providerNodes?: ProviderNode[]
     onRefresh: () => void
+    onToggleConnection: (id: string) => Promise<void>
+    onSetConnectionsActive: (ids: string[], active: boolean) => Promise<number>
     selectedProviderId?: string | null
     onSelectProvider?: (id: string) => void
     onBackToOverview?: () => void
@@ -20,6 +22,8 @@
     connections = [],
     providerNodes = [],
     onRefresh,
+    onToggleConnection,
+    onSetConnectionsActive,
     onImport = () => {},
     selectedProviderId = $bindable(null),
     onSelectProvider,
@@ -30,17 +34,9 @@
   let showAddAnthropicModal = $state(false)
 
   async function handleToggleAll(providerId: string, newActive: boolean) {
-    const conns = connections.filter((c) => c.provider === providerId)
-    const results = await Promise.allSettled(
-      conns.map((c) => api.updateConnection(c.id, { isActive: newActive ? 1 : 0 }))
-    )
-    if (newActive) {
-      const refused = results.find((r) => r.status === 'rejected')
-      if (refused) {
-        const err = (refused as PromiseRejectedResult).reason
-        alert(err instanceof Error ? err.message : String(err))
-      }
-    }
+    const ids = connections.filter((c) => c.provider === providerId).map((c) => c.id)
+    const failed = await onSetConnectionsActive(ids, newActive)
+    if (failed) alert(`${failed} connection(s) could not be updated.`)
     onRefresh()
   }
 
@@ -92,6 +88,8 @@
       onBackToOverview?.()
     }}
     {onRefresh}
+    {onToggleConnection}
+    {onSetConnectionsActive}
     {onSelectProvider}
   />
 {:else}
